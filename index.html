@@ -3,671 +3,719 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Live Robot Obstacle Distance</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Robot Obstacle Distance Detection</title>
 
 <style>
-  * { box-sizing: border-box; }
+* {
+  box-sizing: border-box;
+}
 
-  body {
-    margin: 0;
-    padding: 16px;
-    background: #101820;
-    color: white;
-    font-family: Arial, sans-serif;
-  }
+body {
+  margin: 0;
+  padding: 15px;
+  background: #101820;
+  color: white;
+  font-family: Arial, sans-serif;
+  text-align: center;
+}
 
-  h2 { margin-top: 0; }
+h2 {
+  color: #00e5ff;
+}
 
-  .panel {
-    max-width: 900px;
-    margin: auto;
-  }
+.camera-box {
+  position: relative;
+  width: 100%;
+  max-width: 850px;
+  margin: auto;
+  background: black;
+  overflow: hidden;
+}
 
-  .cameraBox {
-    position: relative;
-    width: 100%;
-    background: black;
-    overflow: hidden;
-    border-radius: 10px;
-  }
+video {
+  width: 100%;
+  display: block;
+}
 
-  video {
-    display: block;
-    width: 100%;
-    height: auto;
-  }
+canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
 
-  canvas {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    touch-action: manipulation;
-  }
+button {
+  padding: 12px 22px;
+  margin: 10px 5px;
+  border: none;
+  border-radius: 7px;
+  background: #00bcd4;
+  color: #001014;
+  font-weight: bold;
+}
 
-  button {
-    padding: 12px 16px;
-    margin: 5px 3px 5px 0;
-    border: 0;
-    border-radius: 7px;
-    background: #00a8e8;
-    color: white;
-    font-weight: bold;
-  }
+.status, .information, #objectList {
+  max-width: 850px;
+  margin: 12px auto;
+  padding: 12px;
+  background: #263746;
+  border-radius: 7px;
+  text-align: left;
+}
 
-  button:disabled { opacity: 0.5; }
+.object-item {
+  padding: 12px;
+  margin: 7px 0;
+  background: #34495e;
+  border-radius: 6px;
+  cursor: pointer;
+}
 
-  .status {
-    margin: 12px 0;
-    padding: 12px;
-    background: #243442;
-    border-radius: 7px;
-    line-height: 1.5;
-  }
+.object-item.selected {
+  border: 2px solid #00e5ff;
+}
 
-  .instructions {
-    color: #d5e4ed;
-    line-height: 1.5;
-    font-size: 14px;
-  }
-
-  #results {
-    margin-top: 12px;
-    padding: 12px;
-    background: #243442;
-    border-radius: 7px;
-    line-height: 1.6;
-  }
+.warning {
+  color: #ffca80;
+  font-size: 13px;
+  max-width: 850px;
+  margin: 20px auto;
+}
 </style>
 </head>
 
 <body>
-<div class="panel">
 
-  <h2>Robot Live Obstacle Detection</h2>
+<h2>Robot Obstacle Detection</h2>
+<p>Automatic 130 cm Virtual Corridor</p>
 
-  <p class="instructions">
-    Start the rear camera. Calibrate the floor before trusting
-    any distance readings.
-  </p>
-
-  <button id="startBtn">Start Camera</button>
-  <button id="calibrateBtn" disabled>Start Calibration</button>
-  <button id="clearBtn">Clear Calibration</button>
-
-  <div class="status" id="status">
-    Camera not started.
-  </div>
-
-  <div class="cameraBox">
-    <video id="video" autoplay playsinline muted></video>
-    <canvas id="overlay"></canvas>
-  </div>
-
-  <div id="results">
-    No obstacle detections yet.
-  </div>
-
-  <p class="instructions">
-    Corridor width: 130 cm (65 cm each side).<br>
-    Yellow line: 4 m reference.<br>
-    Magenta line: 6 m reference.<br>
-    Green boxes: detected objects inside the corridor.<br>
-    Red boxes: detected objects outside the corridor.
-  </p>
-
-  <p class="instructions" id="calibrationHelp"></p>
+<div class="camera-box">
+  <video id="camera" autoplay playsinline muted></video>
+  <canvas id="overlay"></canvas>
 </div>
 
-<!-- TensorFlow.js and COCO-SSD object detection model -->
-<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0"></script>
-<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3"></script>
+<button id="startBtn">START CAMERA</button>
+<button id="stopBtn">STOP CAMERA</button>
 
-<script>
-"use strict";
+<div class="status" id="status">
+Loading AI model...
+</div>
 
-// --------------------------------------------------
-// 1. HTML ELEMENTS
-// --------------------------------------------------
+<div class="information">
+  <p>Camera height: 50 cm</p>
+  <p>Corridor width: 130 cm</p>
+  <p>Left boundary: -65 cm</p>
+  <p>Right boundary: +65 cm</p>
+  <p>Maximum range: 10 metres</p>
+</div>
 
-const video = document.getElementById("video");
+<h3>Detected Objects</h3>
+<div id="objectList">No objects detected.</div>
+
+<p class="warning">
+Distance readings are approximate. Validate camera geometry and
+ground measurements before using this system on a moving robot.
+</p>
+
+<script type="module">
+
+import { pipeline } from
+"https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.2";
+
+// ===================================
+// 1. SETTINGS
+// ===================================
+
+const CAMERA_HEIGHT = 0.50;
+const CORRIDOR_WIDTH = 1.30;
+const HALF_WIDTH = CORRIDOR_WIDTH / 2;
+
+const MAX_DISTANCE = 10;
+
+// Example camera settings.
+// Replace with measured phone-camera values.
+const CAMERA_PITCH_DEG = 15;
+const CAMERA_HFOV_DEG = 70;
+
+const DETECTION_THRESHOLD = 0.55;
+const DETECTION_INTERVAL = 700;
+
+// ===================================
+// 2. HTML ELEMENTS
+// ===================================
+
+const video = document.getElementById("camera");
 const canvas = document.getElementById("overlay");
 const ctx = canvas.getContext("2d");
 
-const startBtn = document.getElementById("startBtn");
-const calibrateBtn = document.getElementById("calibrateBtn");
-const clearBtn = document.getElementById("clearBtn");
-
 const statusBox = document.getElementById("status");
-const resultsBox = document.getElementById("results");
-const calibrationHelp = document.getElementById("calibrationHelp");
+const objectList = document.getElementById("objectList");
 
-// --------------------------------------------------
-// 2. PROJECT SETTINGS
-// --------------------------------------------------
+const startBtn = document.getElementById("startBtn");
+const stopBtn = document.getElementById("stopBtn");
 
-// Corridor is 130 cm wide.
-// World X is measured from the robot centre.
-// World Y is forward distance from the camera ground point.
-
-const HALF_CORRIDOR = 0.65;
-const MAX_DISTANCE = 10.0;
-
-const CAL_NEAR = 2.0;
-const CAL_FAR = 8.0;
-
-// Calibration points must be placed at these positions:
-// 1. Left side, 2 metres forward
-// 2. Right side, 2 metres forward
-// 3. Left side, 8 metres forward
-// 4. Right side, 8 metres forward
-
-const WORLD_POINTS = [
-  [-HALF_CORRIDOR, CAL_NEAR],
-  [ HALF_CORRIDOR, CAL_NEAR],
-  [-HALF_CORRIDOR, CAL_FAR],
-  [ HALF_CORRIDOR, CAL_FAR]
-];
-
-// --------------------------------------------------
+// ===================================
 // 3. VARIABLES
-// --------------------------------------------------
+// ===================================
 
-let stream = null;
-let model = null;
+let detector = null;
+let cameraStream = null;
 let running = false;
-let detecting = false;
+let processing = false;
 
-let calibrationMode = false;
-let calibrationClicks = [];
-let imageToWorld = null;
-let worldToImage = null;
+let detections = [];
+let selectedObject = -1;
 
-let lastPredictions = [];
+// ===================================
+// 4. CAMERA MATH
+// ===================================
 
-// --------------------------------------------------
-// 4. CAMERA START
-// --------------------------------------------------
+const radians = d => d * Math.PI / 180;
 
-startBtn.addEventListener("click", startCamera);
+const pitch = radians(CAMERA_PITCH_DEG);
+const hfov = radians(CAMERA_HFOV_DEG);
 
-async function startCamera() {
-  try {
-    statusBox.textContent = "Opening rear camera...";
+function getCameraParameters() {
 
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: {
-        facingMode: { ideal: "environment" },
-        width: { ideal: 1280 },
-        height: { ideal: 720 }
-      }
-    });
+  const width = video.videoWidth;
+  const height = video.videoHeight;
 
-    video.srcObject = stream;
+  const fx = width / (2 * Math.tan(hfov / 2));
 
-    await new Promise(resolve => {
-      video.onloadedmetadata = resolve;
-    });
+  const vfov = 2 * Math.atan(
+    Math.tan(hfov / 2) * height / width
+  );
 
-    await video.play();
+  const fy = height / (2 * Math.tan(vfov / 2));
 
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-
-    statusBox.textContent = "Loading object detection model...";
-
-    model = await cocoSsd.load({
-      base: "lite_mobilenet_v2"
-    });
-
-    running = true;
-    calibrateBtn.disabled = false;
-
-    statusBox.textContent =
-      "Camera and model ready. Calibrate the floor before measuring.";
-
-    requestAnimationFrame(detectionLoop);
-
-  } catch (error) {
-    console.error(error);
-    statusBox.textContent =
-      "Camera/model error: " + error.message +
-      ". Open this website using HTTPS and allow camera access.";
-  }
+  return {
+    width,
+    height,
+    cx: width / 2,
+    cy: height / 2,
+    fx,
+    fy
+  };
 }
 
-// --------------------------------------------------
-// 5. MATRIX SOLVER
-// Finds a homography from four image points to four
-// known ground-plane points.
-// --------------------------------------------------
+// ===================================
+// 5. PIXEL TO GROUND DISTANCE
+// ===================================
 
-function solveLinearSystem(A, b) {
-  const n = b.length;
+function pixelToGround(u, v, camera) {
 
-  for (let i = 0; i < n; i++) {
-    let maxRow = i;
+  const angle =
+    pitch + Math.atan((v - camera.cy) / camera.fy);
 
-    for (let k = i + 1; k < n; k++) {
-      if (Math.abs(A[k][i]) > Math.abs(A[maxRow][i])) {
-        maxRow = k;
-      }
-    }
+  if (angle <= 0) return null;
 
-    [A[i], A[maxRow]] = [A[maxRow], A[i]];
-    [b[i], b[maxRow]] = [b[maxRow], b[i]];
+  const forward =
+    CAMERA_HEIGHT / Math.tan(angle);
 
-    const pivot = A[i][i];
-
-    if (Math.abs(pivot) < 1e-10) {
-      throw new Error("Calibration points are invalid.");
-    }
-
-    for (let j = i; j < n; j++) {
-      A[i][j] /= pivot;
-    }
-
-    b[i] /= pivot;
-
-    for (let k = 0; k < n; k++) {
-      if (k === i) continue;
-
-      const factor = A[k][i];
-
-      for (let j = i; j < n; j++) {
-        A[k][j] -= factor * A[i][j];
-      }
-
-      b[k] -= factor * b[i];
-    }
-  }
-
-  return b;
-}
-
-function calculateHomography(source, destination) {
-  const A = [];
-  const b = [];
-
-  for (let i = 0; i < 4; i++) {
-    const u = source[i][0];
-    const v = source[i][1];
-
-    const X = destination[i][0];
-    const Y = destination[i][1];
-
-    A.push([
-      u, v, 1,
-      0, 0, 0,
-      -X * u, -X * v
-    ]);
-    b.push(X);
-
-    A.push([
-      0, 0, 0,
-      u, v, 1,
-      -Y * u, -Y * v
-    ]);
-    b.push(Y);
-  }
-
-  const h = solveLinearSystem(A, b);
-
-  return [
-    [h[0], h[1], h[2]],
-    [h[3], h[4], h[5]],
-    [h[6], h[7], 1]
-  ];
-}
-
-function transformPoint(H, u, v) {
-  const denominator =
-    H[2][0] * u + H[2][1] * v + H[2][2];
-
-  if (Math.abs(denominator) < 1e-9) return null;
-
-  const X =
-    (H[0][0] * u + H[0][1] * v + H[0][2]) /
-    denominator;
-
-  const Y =
-    (H[1][0] * u + H[1][1] * v + H[1][2]) /
-    denominator;
-
-  if (!Number.isFinite(X) || !Number.isFinite(Y)) {
+  if (
+    !Number.isFinite(forward) ||
+    forward <= 0 ||
+    forward > MAX_DISTANCE
+  ) {
     return null;
   }
 
-  return [X, Y];
+  const lateral =
+    forward * (u - camera.cx) / camera.fx;
+
+  return {
+    x: lateral,
+    y: forward,
+    distance: Math.hypot(lateral, forward)
+  };
 }
 
-// --------------------------------------------------
-// 6. CALIBRATION
-// --------------------------------------------------
+// ===================================
+// 6. CORRIDOR FILTER
+// ===================================
 
-calibrateBtn.addEventListener("click", () => {
-  if (!running) return;
+function isInsideCorridor(box, camera) {
 
-  calibrationMode = true;
-  calibrationClicks = [];
+  const left = pixelToGround(
+    box.xmin, box.ymax, camera
+  );
 
-  calibrationHelp.textContent =
-    "Calibration: temporarily place four visible floor markers. " +
-    "Tap them in this exact order: LEFT at 2m, RIGHT at 2m, " +
-    "LEFT at 8m, RIGHT at 8m. The left and right markers must be " +
-    "130 cm apart. Keep the camera fixed during calibration.";
+  const right = pixelToGround(
+    box.xmax, box.ymax, camera
+  );
 
-  statusBox.textContent =
-    "Calibration started. Tap the four floor markers in order.";
-});
+  if (!left || !right) return false;
 
-canvas.addEventListener("click", event => {
-  if (!calibrationMode) return;
+  const objectLeft = Math.min(left.x, right.x);
+  const objectRight = Math.max(left.x, right.x);
 
-  const rect = canvas.getBoundingClientRect();
-
-  const u = (event.clientX - rect.left) *
-            canvas.width / rect.width;
-
-  const v = (event.clientY - rect.top) *
-            canvas.height / rect.height;
-
-  calibrationClicks.push([u, v]);
-
-  if (calibrationClicks.length < 4) {
-    statusBox.textContent =
-      "Calibration point " + calibrationClicks.length +
-      " saved. Tap point " + (calibrationClicks.length + 1) + ".";
-    return;
-  }
-
-  try {
-    imageToWorld = calculateHomography(
-      calibrationClicks,
-      WORLD_POINTS
-    );
-
-    worldToImage = calculateHomography(
-      WORLD_POINTS,
-      calibrationClicks
-    );
-
-    localStorage.setItem(
-      "robotImageToWorld",
-      JSON.stringify(imageToWorld)
-    );
-
-    localStorage.setItem(
-      "robotWorldToImage",
-      JSON.stringify(worldToImage)
-    );
-
-    calibrationMode = false;
-    calibrationHelp.textContent =
-      "Calibration saved in this browser. Keep the camera in the same position.";
-
-    statusBox.textContent =
-      "Calibration complete. Check the corridor overlay against the floor.";
-
-  } catch (error) {
-    calibrationMode = false;
-    imageToWorld = null;
-    worldToImage = null;
-
-    statusBox.textContent =
-      "Calibration failed: " + error.message +
-      " Please repeat with four clearly separated floor points.";
-  }
-});
-
-// Restore calibration saved in this browser.
-try {
-  const savedA = localStorage.getItem("robotImageToWorld");
-  const savedB = localStorage.getItem("robotWorldToImage");
-
-  if (savedA && savedB) {
-    imageToWorld = JSON.parse(savedA);
-    worldToImage = JSON.parse(savedB);
-  }
-} catch (error) {
-  imageToWorld = null;
-  worldToImage = null;
+  return (
+    objectLeft <= HALF_WIDTH &&
+    objectRight >= -HALF_WIDTH
+  );
 }
 
-// Clear saved calibration.
-clearBtn.addEventListener("click", () => {
-  localStorage.removeItem("robotImageToWorld");
-  localStorage.removeItem("robotWorldToImage");
+// ===================================
+// 7. DRAW LABEL
+// ===================================
 
-  imageToWorld = null;
-  worldToImage = null;
-  calibrationClicks = [];
-  calibrationMode = false;
+function drawText(text, x, y, color) {
 
-  statusBox.textContent =
-    "Calibration cleared. Calibrate again before measuring.";
-});
+  ctx.font = "bold 15px Arial";
 
-// --------------------------------------------------
-// 7. DRAW A WORLD LINE ON THE CAMERA IMAGE
-// --------------------------------------------------
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = "black";
+  ctx.strokeText(text, x, y);
 
-function drawWorldLine(x1, y1, x2, y2, color, label) {
-  if (!worldToImage) return;
+  ctx.fillStyle = color;
+  ctx.fillText(text, x, y);
+}
+
+// ===================================
+// 8. DRAW CORRIDOR
+// ===================================
+
+function drawCorridor(camera) {
+
+  function project(x, y) {
+
+    const u = camera.cx + camera.fx * x / y;
+
+    const angle =
+      Math.atan(CAMERA_HEIGHT / y) - pitch;
+
+    const v = camera.cy +
+      camera.fy * Math.tan(angle);
+
+    return { x: u, y: v };
+  }
+
+  const leftNear = project(-HALF_WIDTH, 1);
+  const leftFar = project(-HALF_WIDTH, MAX_DISTANCE);
+
+  const rightNear = project(HALF_WIDTH, 1);
+  const rightFar = project(HALF_WIDTH, MAX_DISTANCE);
+
+  ctx.strokeStyle = "#00ff66";
+  ctx.lineWidth = 4;
 
   ctx.beginPath();
-
-  const steps = 30;
-
-  for (let i = 0; i <= steps; i++) {
-    const t = i / steps;
-
-    const X = x1 + (x2 - x1) * t;
-    const Y = y1 + (y2 - y1) * t;
-
-    const p = transformPoint(worldToImage, X, Y);
-    if (!p) continue;
-
-    if (i === 0) {
-      ctx.moveTo(p[0], p[1]);
-    } else {
-      ctx.lineTo(p[0], p[1]);
-    }
-  }
-
-  ctx.strokeStyle = color;
-  ctx.lineWidth = 4;
+  ctx.moveTo(leftNear.x, leftNear.y);
+  ctx.lineTo(leftFar.x, leftFar.y);
   ctx.stroke();
 
-  const labelPoint = transformPoint(worldToImage, x1, y1);
+  ctx.beginPath();
+  ctx.moveTo(rightNear.x, rightNear.y);
+  ctx.lineTo(rightFar.x, rightFar.y);
+  ctx.stroke();
 
-  if (labelPoint) {
-    ctx.fillStyle = color;
-    ctx.font = "bold 24px Arial";
-    ctx.fillText(label, labelPoint[0] + 8, labelPoint[1] - 8);
-  }
+  drawText("LEFT -65 cm", 10, 25, "#00ff66");
+
+  drawText(
+    "RIGHT +65 cm",
+    camera.width - 150,
+    25,
+    "#00ff66"
+  );
+
+  ctx.beginPath();
+  ctx.moveTo(camera.cx, 0);
+  ctx.lineTo(camera.cx, camera.height);
+  ctx.strokeStyle = "#00d9ff";
+  ctx.lineWidth = 2;
+  ctx.setLineDash([8, 8]);
+  ctx.stroke();
+  ctx.setLineDash([]);
 }
 
-// --------------------------------------------------
-// 8. DRAW CORRIDOR AND DISTANCE REFERENCE LINES
-// --------------------------------------------------
+// ===================================
+// 9. DRAW 4m AND 6m LINES
+// ===================================
 
-function drawGuides() {
-  if (!worldToImage) return;
+function drawReferenceLine(distance, camera, color, label) {
 
-  // Corridor boundaries: 130 cm total width.
-  drawWorldLine(
-    -HALF_CORRIDOR, 0.5,
-    -HALF_CORRIDOR, MAX_DISTANCE,
-    "#00ff66", "LEFT 65 cm"
-  );
+  const angle =
+    Math.atan(CAMERA_HEIGHT / distance) - pitch;
 
-  drawWorldLine(
-    HALF_CORRIDOR, 0.5,
-    HALF_CORRIDOR, MAX_DISTANCE,
-    "#00ff66", "RIGHT 65 cm"
-  );
+  const v =
+    camera.cy + camera.fy * Math.tan(angle);
 
-  // 4 metre and 6 metre reference lines.
-  drawWorldLine(
-    -HALF_CORRIDOR, 4,
-    HALF_CORRIDOR, 4,
-    "#ffff00", "4 m"
-  );
+  if (v < 0 || v > camera.height) return;
 
-  drawWorldLine(
-    -HALF_CORRIDOR, 6,
-    HALF_CORRIDOR, 6,
-    "#ff00ff", "6 m"
-  );
+  ctx.beginPath();
+  ctx.moveTo(0, v);
+  ctx.lineTo(camera.width, v);
 
-  // 10 metre target line.
-  drawWorldLine(
-    -HALF_CORRIDOR, 10,
-    HALF_CORRIDOR, 10,
-    "#00ccff", "10 m"
-  );
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 3;
+  ctx.setLineDash([12, 7]);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  drawText(label, 10, v - 8, color);
 }
 
-// --------------------------------------------------
-// 9. OBJECT DETECTION AND DISTANCE
-// --------------------------------------------------
+// ===================================
+// 10. DRAW OBJECTS
+// ===================================
 
-async function detectionLoop() {
-  if (!running) return;
+function drawObjects() {
 
-  if (!detecting && model && video.readyState >= 2) {
-    detecting = true;
+  detections.forEach((item, index) => {
 
-    try {
-      lastPredictions = await model.detect(video);
-      drawFrame();
-    } catch (error) {
-      console.error(error);
-    }
+    const b = item.box;
 
-    detecting = false;
-  }
-
-  requestAnimationFrame(detectionLoop);
-}
-
-function drawFrame() {
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-  // Show calibration tap locations.
-  calibrationClicks.forEach((p, index) => {
-    ctx.beginPath();
-    ctx.arc(p[0], p[1], 12, 0, Math.PI * 2);
-    ctx.fillStyle = "#ffffff";
-    ctx.fill();
-
-    ctx.fillStyle = "#000000";
-    ctx.font = "bold 18px Arial";
-    ctx.fillText(String(index + 1), p[0] - 5, p[1] + 6);
-  });
-
-  if (calibrationMode) return;
-
-  drawGuides();
-
-  if (!imageToWorld) {
-    ctx.fillStyle = "yellow";
-    ctx.font = "bold 26px Arial";
-    ctx.fillText("PLEASE CALIBRATE FLOOR", 20, 40);
-
-    resultsBox.textContent =
-      "Object detection is running, but real-world distances are disabled until calibration.";
-    return;
-  }
-
-  const lines = [];
-
-  for (const object of lastPredictions) {
-    const [x, y, w, h] = object.bbox;
-
-    if (object.score < 0.45) continue;
-
-    // Approximate ground footprint using the bottom of the box.
-    // This is an estimate, not a segmentation mask.
-    const leftGround = transformPoint(
-      imageToWorld, x, y + h
-    );
-
-    const rightGround = transformPoint(
-      imageToWorld, x + w, y + h
-    );
-
-    const centreGround = transformPoint(
-      imageToWorld, x + w / 2, y + h
-    );
-
-    let insideCorridor = false;
-    let distanceText = "Not measurable";
-
-    if (leftGround && rightGround && centreGround) {
-      const minX = Math.min(leftGround[0], rightGround[0]);
-      const maxX = Math.max(leftGround[0], rightGround[0]);
-
-      // Include an object if its estimated footprint intersects
-      // the corridor, rather than checking only its centre.
-      insideCorridor =
-        maxX >= -HALF_CORRIDOR &&
-        minX <= HALF_CORRIDOR;
-
-      const distance = centreGround[1];
-
-      if (distance > 0 && distance <= MAX_DISTANCE) {
-        distanceText = distance.toFixed(2) + " m";
-      } else {
-        distanceText = "Outside calibrated range";
-      }
-    }
-
-    const color = insideCorridor ? "#00ff66" : "#ff4444";
+    const color =
+      index === selectedObject ? "#00e5ff" : "#ff4040";
 
     ctx.strokeStyle = color;
     ctx.lineWidth = 3;
-    ctx.strokeRect(x, y, w, h);
 
-    const label =
-      object.class + " | " +
-      Math.round(object.score * 100) + "% | " +
-      distanceText;
-
-    ctx.font = "bold 18px Arial";
-    const textWidth = ctx.measureText(label).width;
-
-    ctx.fillStyle = color;
-    ctx.fillRect(x, Math.max(0, y - 28), textWidth + 10, 27);
-
-    ctx.fillStyle = "#000000";
-    ctx.fillText(label, x + 5, Math.max(20, y - 8));
-
-    lines.push(
-      object.class + ": " + distanceText +
-      " | " + (insideCorridor ? "IN CORRIDOR" : "OUTSIDE CORRIDOR")
+    ctx.strokeRect(
+      b.xmin,
+      b.ymin,
+      b.xmax - b.xmin,
+      b.ymax - b.ymin
     );
+
+    drawText(
+      `${item.label} ${item.distance.toFixed(2)} m`,
+      b.xmin,
+      Math.max(18, b.ymin - 8),
+      color
+    );
+  });
+}
+
+// ===================================
+// 11. OBJECT LIST
+// ===================================
+
+function updateObjectList() {
+
+  objectList.innerHTML = "";
+
+  if (detections.length === 0) {
+    objectList.textContent =
+      "No supported objects inside corridor.";
+    return;
   }
 
-  resultsBox.innerHTML = lines.length
-    ? lines.map(line => escapeHTML(line)).join("<br>")
-    : "No supported objects detected.";
+  detections.forEach((item, index) => {
+
+    const div = document.createElement("div");
+
+    div.className = "object-item";
+
+    if (index === selectedObject) {
+      div.classList.add("selected");
+    }
+
+    div.textContent =
+      `${item.label} - ${item.distance.toFixed(2)} metres`;
+
+    div.onclick = () => {
+      selectedObject = index;
+      updateObjectList();
+    };
+
+    objectList.appendChild(div);
+  });
 }
 
-function escapeHTML(value) {
-  return value.replace(/[&<>"']/g, char => ({
-    "&": "&amp;",
-    "<": "&lt;",
-    ">": "&gt;",
-    '"': "&quot;",
-    "'": "&#39;"
-  })[char]);
+// ===================================
+// 12. AI OBJECT DETECTION
+// ===================================
+
+async function detectObjects() {
+
+  if (!running || processing || !detector) return;
+
+  processing = true;
+
+  try {
+
+    const camera = getCameraParameters();
+
+    const workCanvas = document.createElement("canvas");
+
+    const scale = Math.min(
+      640 / camera.width,
+      480 / camera.height,
+      1
+    );
+
+    workCanvas.width = Math.round(camera.width * scale);
+    workCanvas.height = Math.round(camera.height * scale);
+
+    const workCtx = workCanvas.getContext("2d");
+
+    workCtx.drawImage(
+      video,
+      0,
+      0,
+      workCanvas.width,
+      workCanvas.height
+    );
+
+    const image = workCanvas.toDataURL("image/jpeg", 0.8);
+
+    const results = await detector(image, {
+      threshold: DETECTION_THRESHOLD
+    });
+
+    const found = [];
+
+    for (const result of results) {
+
+      const box = {
+        xmin: result.box.xmin / scale,
+        ymin: result.box.ymin / scale,
+        xmax: result.box.xmax / scale,
+        ymax: result.box.ymax / scale
+      };
+
+      const centerX =
+        (box.xmin + box.xmax) / 2;
+
+      const ground = pixelToGround(
+        centerX,
+        box.ymax,
+        camera
+      );
+
+      if (!ground) continue;
+
+      if (!isInsideCorridor(box, camera)) continue;
+
+      found.push({
+        label: result.label,
+        score: result.score,
+        box,
+        distance: ground.y,
+        lateral: ground.x
+      });
+    }
+
+    detections = found;
+
+    if (selectedObject >= detections.length) {
+      selectedObject = -1;
+    }
+
+    statusBox.textContent =
+      `System running | ${detections.length} objects detected`;
+
+    updateObjectList();
+
+  } catch (error) {
+
+    console.error(error);
+    statusBox.textContent = error.message;
+
+  } finally {
+
+    processing = false;
+  }
 }
+
+// ===================================
+// 13. LIVE DISPLAY
+// ===================================
+
+function drawScreen() {
+
+  if (!running || video.readyState < 2) {
+    requestAnimationFrame(drawScreen);
+    return;
+  }
+
+  const camera = getCameraParameters();
+
+  canvas.width = camera.width;
+  canvas.height = camera.height;
+
+  ctx.clearRect(0, 0, camera.width, camera.height);
+
+  drawCorridor(camera);
+
+  drawReferenceLine(
+    4, camera, "#ffff00", "INNER FRAME 4.00m"
+  );
+
+  drawReferenceLine(
+    6, camera, "#ff00ff", "OUTER FRAME 6.00m"
+  );
+
+  drawObjects();
+
+  requestAnimationFrame(drawScreen);
+}
+
+// ===================================
+// 14. DETECTION LOOP
+// ===================================
+
+async function detectionLoop() {
+
+  if (!running) return;
+
+  await detectObjects();
+
+  if (running) {
+    setTimeout(detectionLoop, DETECTION_INTERVAL);
+  }
+}
+
+// ===================================
+// 15. START CAMERA
+// ===================================
+
+async function startCamera() {
+
+  try {
+
+    if (!detector) {
+      statusBox.textContent = "AI model is loading.";
+      return;
+    }
+
+    cameraStream =
+      await navigator.mediaDevices.getUserMedia({
+
+        audio: false,
+
+        video: {
+          facingMode: { ideal: "environment" },
+          width: { ideal: 1280 },
+          height: { ideal: 720 }
+        }
+
+      });
+
+    video.srcObject = cameraStream;
+
+    await video.play();
+
+    running = true;
+
+    statusBox.textContent = "Camera started.";
+
+    requestAnimationFrame(drawScreen);
+
+    detectionLoop();
+
+  } catch (error) {
+
+    console.error(error);
+
+    statusBox.textContent =
+      "Camera error: " + error.message;
+  }
+}
+
+// ===================================
+// 16. STOP CAMERA
+// ===================================
+
+function stopCamera() {
+
+  running = false;
+
+  if (cameraStream) {
+
+    cameraStream.getTracks().forEach(track => {
+      track.stop();
+    });
+
+    cameraStream = null;
+  }
+
+  video.srcObject = null;
+
+  detections = [];
+  selectedObject = -1;
+
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  objectList.textContent = "Camera stopped.";
+
+  statusBox.textContent = "System stopped.";
+}
+
+// ===================================
+// 17. SELECT OBJECT BY TOUCH
+// ===================================
+
+canvas.addEventListener("click", event => {
+
+  if (!running) return;
+
+  const rect = canvas.getBoundingClientRect();
+
+  const x =
+    (event.clientX - rect.left) *
+    canvas.width / rect.width;
+
+  const y =
+    (event.clientY - rect.top) *
+    canvas.height / rect.height;
+
+  selectedObject = detections.findIndex(item => {
+
+    const b = item.box;
+
+    return (
+      x >= b.xmin &&
+      x <= b.xmax &&
+      y >= b.ymin &&
+      y <= b.ymax
+    );
+
+  });
+
+  updateObjectList();
+});
+
+// ===================================
+// 18. BUTTONS
+// ===================================
+
+startBtn.addEventListener("click", startCamera);
+stopBtn.addEventListener("click", stopCamera);
+
+// ===================================
+// 19. LOAD PRETRAINED MODEL
+// ===================================
+
+async function initialize() {
+
+  try {
+
+    statusBox.textContent =
+      "Downloading AI object detection model...";
+
+    detector = await pipeline(
+      "object-detection",
+      "Xenova/detr-resnet-50"
+    );
+
+    statusBox.textContent =
+      "AI model ready. Press START CAMERA.";
+
+  } catch (error) {
+
+    console.error(error);
+
+    statusBox.textContent =
+      "Model loading failed: " + error.message;
+  }
+}
+
+initialize();
 
 </script>
+
 </body>
 </html>
-</olera>
