@@ -1,0 +1,673 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live Robot Obstacle Distance</title>
+
+<style>
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    padding: 16px;
+    background: #101820;
+    color: white;
+    font-family: Arial, sans-serif;
+  }
+
+  h2 { margin-top: 0; }
+
+  .panel {
+    max-width: 900px;
+    margin: auto;
+  }
+
+  .cameraBox {
+    position: relative;
+    width: 100%;
+    background: black;
+    overflow: hidden;
+    border-radius: 10px;
+  }
+
+  video {
+    display: block;
+    width: 100%;
+    height: auto;
+  }
+
+  canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    touch-action: manipulation;
+  }
+
+  button {
+    padding: 12px 16px;
+    margin: 5px 3px 5px 0;
+    border: 0;
+    border-radius: 7px;
+    background: #00a8e8;
+    color: white;
+    font-weight: bold;
+  }
+
+  button:disabled { opacity: 0.5; }
+
+  .status {
+    margin: 12px 0;
+    padding: 12px;
+    background: #243442;
+    border-radius: 7px;
+    line-height: 1.5;
+  }
+
+  .instructions {
+    color: #d5e4ed;
+    line-height: 1.5;
+    font-size: 14px;
+  }
+
+  #results {
+    margin-top: 12px;
+    padding: 12px;
+    background: #243442;
+    border-radius: 7px;
+    line-height: 1.6;
+  }
+</style>
+</head>
+
+<body>
+<div class="panel">
+
+  <h2>Robot Live Obstacle Detection</h2>
+
+  <p class="instructions">
+    Start the rear camera. Calibrate the floor before trusting
+    any distance readings.
+  </p>
+
+  <button id="startBtn">Start Camera</button>
+  <button id="calibrateBtn" disabled>Start Calibration</button>
+  <button id="clearBtn">Clear Calibration</button>
+
+  <div class="status" id="status">
+    Camera not started.
+  </div>
+
+  <div class="cameraBox">
+    <video id="video" autoplay playsinline muted></video>
+    <canvas id="overlay"></canvas>
+  </div>
+
+  <div id="results">
+    No obstacle detections yet.
+  </div>
+
+  <p class="instructions">
+    Corridor width: 130 cm (65 cm each side).<br>
+    Yellow line: 4 m reference.<br>
+    Magenta line: 6 m reference.<br>
+    Green boxes: detected objects inside the corridor.<br>
+    Red boxes: detected objects outside the corridor.
+  </p>
+
+  <p class="instructions" id="calibrationHelp"></p>
+</div>
+
+<!-- TensorFlow.js and COCO-SSD object detection model -->
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3"></script>
+
+<script>
+"use strict";
+
+// --------------------------------------------------
+// 1. HTML ELEMENTS
+// --------------------------------------------------
+
+const video = document.getElementById("video");
+const canvas = document.getElementById("overlay");
+const ctx = canvas.getContext("2d");
+
+const startBtn = document.getElementById("startBtn");
+const calibrateBtn = document.getElementById("calibrateBtn");
+const clearBtn = document.getElementById("clearBtn");
+
+const statusBox = document.getElementById("status");
+const resultsBox = document.getElementById("results");
+const calibrationHelp = document.getElementById("calibrationHelp");
+
+// --------------------------------------------------
+// 2. PROJECT SETTINGS
+// --------------------------------------------------
+
+// Corridor is 130 cm wide.
+// World X is measured from the robot centre.
+// World Y is forward distance from the camera ground point.
+
+const HALF_CORRIDOR = 0.65;
+const MAX_DISTANCE = 10.0;
+
+const CAL_NEAR = 2.0;
+const CAL_FAR = 8.0;
+
+// Calibration points must be placed at these positions:
+// 1. Left side, 2 metres forward
+// 2. Right side, 2 metres forward
+// 3. Left side, 8 metres forward
+// 4. Right side, 8 metres forward
+
+const WORLD_POINTS = [
+  [-HALF_CORRIDOR, CAL_NEAR],
+  [ HALF_CORRIDOR, CAL_NEAR],
+  [-HALF_CORRIDOR, CAL_FAR],
+  [ HALF_CORRIDOR, CAL_FAR]
+];
+
+// --------------------------------------------------
+// 3. VARIABLES
+// --------------------------------------------------
+
+let stream = null;
+let model = null;
+let running = false;
+let detecting = false;
+
+let calibrationMode = false;
+let calibrationClicks = [];
+let imageToWorld = null;
+let worldToImage = null;
+
+let lastPredictions = [];
+
+// --------------------------------------------------
+// 4. CAMERA START
+// --------------------------------------------------
+
+startBtn.addEventListener("click", startCamera);
+
+async function startCamera() {
+  try {
+    statusBox.textContent = "Opening rear camera...";
+
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: {
+        facingMode: { ideal: "environment" },
+        width: { ideal: 1280 },
+        height: { ideal: 720 }
+      }
+    });
+
+    video.srcObject = stream;
+
+    await new Promise(resolve => {
+      video.onloadedmetadata = resolve;
+    });
+
+    await video.play();
+
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+
+    statusBox.textContent = "Loading object detection model...";
+
+    model = await cocoSsd.load({
+      base: "lite_mobilenet_v2"
+    });
+
+    running = true;
+    calibrateBtn.disabled = false;
+
+    statusBox.textContent =
+      "Camera and model ready. Calibrate the floor before measuring.";
+
+    requestAnimationFrame(detectionLoop);
+
+  } catch (error) {
+    console.error(error);
+    statusBox.textContent =
+      "Camera/model error: " + error.message +
+      ". Open this website using HTTPS and allow camera access.";
+  }
+}
+
+// --------------------------------------------------
+// 5. MATRIX SOLVER
+// Finds a homography from four image points to four
+// known ground-plane points.
+// --------------------------------------------------
+
+function solveLinearSystem(A, b) {
+  const n = b.length;
+
+  for (let i = 0; i < n; i++) {
+    let maxRow = i;
+
+    for (let k = i + 1; k < n; k++) {
+      if (Math.abs(A[k][i]) > Math.abs(A[maxRow][i])) {
+        maxRow = k;
+      }
+    }
+
+    [A[i], A[maxRow]] = [A[maxRow], A[i]];
+    [b[i], b[maxRow]] = [b[maxRow], b[i]];
+
+    const pivot = A[i][i];
+
+    if (Math.abs(pivot) < 1e-10) {
+      throw new Error("Calibration points are invalid.");
+    }
+
+    for (let j = i; j < n; j++) {
+      A[i][j] /= pivot;
+    }
+
+    b[i] /= pivot;
+
+    for (let k = 0; k < n; k++) {
+      if (k === i) continue;
+
+      const factor = A[k][i];
+
+      for (let j = i; j < n; j++) {
+        A[k][j] -= factor * A[i][j];
+      }
+
+      b[k] -= factor * b[i];
+    }
+  }
+
+  return b;
+}
+
+function calculateHomography(source, destination) {
+  const A = [];
+  const b = [];
+
+  for (let i = 0; i < 4; i++) {
+    const u = source[i][0];
+    const v = source[i][1];
+
+    const X = destination[i][0];
+    const Y = destination[i][1];
+
+    A.push([
+      u, v, 1,
+      0, 0, 0,
+      -X * u, -X * v
+    ]);
+    b.push(X);
+
+    A.push([
+      0, 0, 0,
+      u, v, 1,
+      -Y * u, -Y * v
+    ]);
+    b.push(Y);
+  }
+
+  const h = solveLinearSystem(A, b);
+
+  return [
+    [h[0], h[1], h[2]],
+    [h[3], h[4], h[5]],
+    [h[6], h[7], 1]
+  ];
+}
+
+function transformPoint(H, u, v) {
+  const denominator =
+    H[2][0] * u + H[2][1] * v + H[2][2];
+
+  if (Math.abs(denominator) < 1e-9) return null;
+
+  const X =
+    (H[0][0] * u + H[0][1] * v + H[0][2]) /
+    denominator;
+
+  const Y =
+    (H[1][0] * u + H[1][1] * v + H[1][2]) /
+    denominator;
+
+  if (!Number.isFinite(X) || !Number.isFinite(Y)) {
+    return null;
+  }
+
+  return [X, Y];
+}
+
+// --------------------------------------------------
+// 6. CALIBRATION
+// --------------------------------------------------
+
+calibrateBtn.addEventListener("click", () => {
+  if (!running) return;
+
+  calibrationMode = true;
+  calibrationClicks = [];
+
+  calibrationHelp.textContent =
+    "Calibration: temporarily place four visible floor markers. " +
+    "Tap them in this exact order: LEFT at 2m, RIGHT at 2m, " +
+    "LEFT at 8m, RIGHT at 8m. The left and right markers must be " +
+    "130 cm apart. Keep the camera fixed during calibration.";
+
+  statusBox.textContent =
+    "Calibration started. Tap the four floor markers in order.";
+});
+
+canvas.addEventListener("click", event => {
+  if (!calibrationMode) return;
+
+  const rect = canvas.getBoundingClientRect();
+
+  const u = (event.clientX - rect.left) *
+            canvas.width / rect.width;
+
+  const v = (event.clientY - rect.top) *
+            canvas.height / rect.height;
+
+  calibrationClicks.push([u, v]);
+
+  if (calibrationClicks.length < 4) {
+    statusBox.textContent =
+      "Calibration point " + calibrationClicks.length +
+      " saved. Tap point " + (calibrationClicks.length + 1) + ".";
+    return;
+  }
+
+  try {
+    imageToWorld = calculateHomography(
+      calibrationClicks,
+      WORLD_POINTS
+    );
+
+    worldToImage = calculateHomography(
+      WORLD_POINTS,
+      calibrationClicks
+    );
+
+    localStorage.setItem(
+      "robotImageToWorld",
+      JSON.stringify(imageToWorld)
+    );
+
+    localStorage.setItem(
+      "robotWorldToImage",
+      JSON.stringify(worldToImage)
+    );
+
+    calibrationMode = false;
+    calibrationHelp.textContent =
+      "Calibration saved in this browser. Keep the camera in the same position.";
+
+    statusBox.textContent =
+      "Calibration complete. Check the corridor overlay against the floor.";
+
+  } catch (error) {
+    calibrationMode = false;
+    imageToWorld = null;
+    worldToImage = null;
+
+    statusBox.textContent =
+      "Calibration failed: " + error.message +
+      " Please repeat with four clearly separated floor points.";
+  }
+});
+
+// Restore calibration saved in this browser.
+try {
+  const savedA = localStorage.getItem("robotImageToWorld");
+  const savedB = localStorage.getItem("robotWorldToImage");
+
+  if (savedA && savedB) {
+    imageToWorld = JSON.parse(savedA);
+    worldToImage = JSON.parse(savedB);
+  }
+} catch (error) {
+  imageToWorld = null;
+  worldToImage = null;
+}
+
+// Clear saved calibration.
+clearBtn.addEventListener("click", () => {
+  localStorage.removeItem("robotImageToWorld");
+  localStorage.removeItem("robotWorldToImage");
+
+  imageToWorld = null;
+  worldToImage = null;
+  calibrationClicks = [];
+  calibrationMode = false;
+
+  statusBox.textContent =
+    "Calibration cleared. Calibrate again before measuring.";
+});
+
+// --------------------------------------------------
+// 7. DRAW A WORLD LINE ON THE CAMERA IMAGE
+// --------------------------------------------------
+
+function drawWorldLine(x1, y1, x2, y2, color, label) {
+  if (!worldToImage) return;
+
+  ctx.beginPath();
+
+  const steps = 30;
+
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+
+    const X = x1 + (x2 - x1) * t;
+    const Y = y1 + (y2 - y1) * t;
+
+    const p = transformPoint(worldToImage, X, Y);
+    if (!p) continue;
+
+    if (i === 0) {
+      ctx.moveTo(p[0], p[1]);
+    } else {
+      ctx.lineTo(p[0], p[1]);
+    }
+  }
+
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 4;
+  ctx.stroke();
+
+  const labelPoint = transformPoint(worldToImage, x1, y1);
+
+  if (labelPoint) {
+    ctx.fillStyle = color;
+    ctx.font = "bold 24px Arial";
+    ctx.fillText(label, labelPoint[0] + 8, labelPoint[1] - 8);
+  }
+}
+
+// --------------------------------------------------
+// 8. DRAW CORRIDOR AND DISTANCE REFERENCE LINES
+// --------------------------------------------------
+
+function drawGuides() {
+  if (!worldToImage) return;
+
+  // Corridor boundaries: 130 cm total width.
+  drawWorldLine(
+    -HALF_CORRIDOR, 0.5,
+    -HALF_CORRIDOR, MAX_DISTANCE,
+    "#00ff66", "LEFT 65 cm"
+  );
+
+  drawWorldLine(
+    HALF_CORRIDOR, 0.5,
+    HALF_CORRIDOR, MAX_DISTANCE,
+    "#00ff66", "RIGHT 65 cm"
+  );
+
+  // 4 metre and 6 metre reference lines.
+  drawWorldLine(
+    -HALF_CORRIDOR, 4,
+    HALF_CORRIDOR, 4,
+    "#ffff00", "4 m"
+  );
+
+  drawWorldLine(
+    -HALF_CORRIDOR, 6,
+    HALF_CORRIDOR, 6,
+    "#ff00ff", "6 m"
+  );
+
+  // 10 metre target line.
+  drawWorldLine(
+    -HALF_CORRIDOR, 10,
+    HALF_CORRIDOR, 10,
+    "#00ccff", "10 m"
+  );
+}
+
+// --------------------------------------------------
+// 9. OBJECT DETECTION AND DISTANCE
+// --------------------------------------------------
+
+async function detectionLoop() {
+  if (!running) return;
+
+  if (!detecting && model && video.readyState >= 2) {
+    detecting = true;
+
+    try {
+      lastPredictions = await model.detect(video);
+      drawFrame();
+    } catch (error) {
+      console.error(error);
+    }
+
+    detecting = false;
+  }
+
+  requestAnimationFrame(detectionLoop);
+}
+
+function drawFrame() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // Show calibration tap locations.
+  calibrationClicks.forEach((p, index) => {
+    ctx.beginPath();
+    ctx.arc(p[0], p[1], 12, 0, Math.PI * 2);
+    ctx.fillStyle = "#ffffff";
+    ctx.fill();
+
+    ctx.fillStyle = "#000000";
+    ctx.font = "bold 18px Arial";
+    ctx.fillText(String(index + 1), p[0] - 5, p[1] + 6);
+  });
+
+  if (calibrationMode) return;
+
+  drawGuides();
+
+  if (!imageToWorld) {
+    ctx.fillStyle = "yellow";
+    ctx.font = "bold 26px Arial";
+    ctx.fillText("PLEASE CALIBRATE FLOOR", 20, 40);
+
+    resultsBox.textContent =
+      "Object detection is running, but real-world distances are disabled until calibration.";
+    return;
+  }
+
+  const lines = [];
+
+  for (const object of lastPredictions) {
+    const [x, y, w, h] = object.bbox;
+
+    if (object.score < 0.45) continue;
+
+    // Approximate ground footprint using the bottom of the box.
+    // This is an estimate, not a segmentation mask.
+    const leftGround = transformPoint(
+      imageToWorld, x, y + h
+    );
+
+    const rightGround = transformPoint(
+      imageToWorld, x + w, y + h
+    );
+
+    const centreGround = transformPoint(
+      imageToWorld, x + w / 2, y + h
+    );
+
+    let insideCorridor = false;
+    let distanceText = "Not measurable";
+
+    if (leftGround && rightGround && centreGround) {
+      const minX = Math.min(leftGround[0], rightGround[0]);
+      const maxX = Math.max(leftGround[0], rightGround[0]);
+
+      // Include an object if its estimated footprint intersects
+      // the corridor, rather than checking only its centre.
+      insideCorridor =
+        maxX >= -HALF_CORRIDOR &&
+        minX <= HALF_CORRIDOR;
+
+      const distance = centreGround[1];
+
+      if (distance > 0 && distance <= MAX_DISTANCE) {
+        distanceText = distance.toFixed(2) + " m";
+      } else {
+        distanceText = "Outside calibrated range";
+      }
+    }
+
+    const color = insideCorridor ? "#00ff66" : "#ff4444";
+
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 3;
+    ctx.strokeRect(x, y, w, h);
+
+    const label =
+      object.class + " | " +
+      Math.round(object.score * 100) + "% | " +
+      distanceText;
+
+    ctx.font = "bold 18px Arial";
+    const textWidth = ctx.measureText(label).width;
+
+    ctx.fillStyle = color;
+    ctx.fillRect(x, Math.max(0, y - 28), textWidth + 10, 27);
+
+    ctx.fillStyle = "#000000";
+    ctx.fillText(label, x + 5, Math.max(20, y - 8));
+
+    lines.push(
+      object.class + ": " + distanceText +
+      " | " + (insideCorridor ? "IN CORRIDOR" : "OUTSIDE CORRIDOR")
+    );
+  }
+
+  resultsBox.innerHTML = lines.length
+    ? lines.map(line => escapeHTML(line)).join("<br>")
+    : "No supported objects detected.";
+}
+
+function escapeHTML(value) {
+  return value.replace(/[&<>"']/g, char => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;"
+  })[char]);
+}
+
+</script>
+</body>
+</html>
+</olera>
