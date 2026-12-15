@@ -4,7 +4,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Robot Obstacle Distance Detection</title>
+<title>AR Distance Meter</title>
 
 <style>
 * {
@@ -13,707 +13,683 @@
 
 body {
   margin: 0;
-  padding: 15px;
-  background: #101820;
+  background: #080d17;
   color: white;
   font-family: Arial, sans-serif;
-  text-align: center;
-}
-
-h2 {
-  color: #00e5ff;
-}
-
-.camera-box {
-  position: relative;
-  width: 100%;
-  max-width: 850px;
-  margin: auto;
-  background: black;
   overflow: hidden;
 }
 
-video {
-  width: 100%;
-  display: block;
+#app {
+  position: fixed;
+  inset: 0;
+  background: #080d17;
 }
 
-canvas {
+header {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 5;
+  padding: 18px;
+  background: linear-gradient(#080d17dd, transparent);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+header h2 {
+  margin: 0;
+  font-size: 19px;
+}
+
+#status {
+  color: #facc15;
+  font-size: 12px;
+}
+
+#overlay {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
+  pointer-events: none;
+  z-index: 3;
+}
+
+#controls {
+  position: absolute;
+  bottom: 25px;
+  left: 15px;
+  right: 15px;
+  z-index: 5;
+  display: flex;
+  gap: 10px;
+  justify-content: center;
 }
 
 button {
-  padding: 12px 22px;
-  margin: 10px 5px;
-  border: none;
-  border-radius: 7px;
-  background: #00bcd4;
-  color: #001014;
+  border: 0;
+  border-radius: 12px;
+  padding: 15px 20px;
+  font-size: 15px;
   font-weight: bold;
+  background: #16a34a;
+  color: white;
 }
 
-.status, .information, #objectList {
-  max-width: 850px;
-  margin: 12px auto;
+#stop {
+  background: #dc2626;
+  display: none;
+}
+
+#info {
+  position: absolute;
+  bottom: 95px;
+  left: 15px;
+  right: 15px;
+  z-index: 5;
   padding: 12px;
-  background: #263746;
-  border-radius: 7px;
-  text-align: left;
-}
-
-.object-item {
-  padding: 12px;
-  margin: 7px 0;
-  background: #34495e;
-  border-radius: 6px;
-  cursor: pointer;
-}
-
-.object-item.selected {
-  border: 2px solid #00e5ff;
-}
-
-.warning {
-  color: #ffca80;
+  background: #101b2bdc;
+  border-radius: 12px;
   font-size: 13px;
-  max-width: 850px;
-  margin: 20px auto;
+  line-height: 1.5;
+  max-height: 130px;
+  overflow: auto;
 }
+
+#info b {
+  color: #4ade80;
+}
+
 </style>
 </head>
 
 <body>
 
-<h2>Robot Obstacle Detection</h2>
-<p>Automatic 130 cm Virtual Corridor</p>
+<div id="app">
 
-<div class="camera-box">
-  <video id="camera" autoplay playsinline muted></video>
-  <canvas id="overlay"></canvas>
+<header>
+  <h2>📏 DISTANCE METER</h2>
+  <span id="status">READY</span>
+</header>
+
+<canvas id="overlay"></canvas>
+
+<div id="info">
+  Press START AR to begin measuring.
 </div>
 
-<button id="startBtn">START CAMERA</button>
-<button id="stopBtn">STOP CAMERA</button>
-
-<div class="status" id="status">
-Loading AI model...
+<div id="controls">
+  <button id="start">START AR</button>
+  <button id="stop">STOP</button>
 </div>
 
-<div class="information">
-  <p>Camera height: 50 cm</p>
-  <p>Corridor width: 130 cm</p>
-  <p>Left boundary: -65 cm</p>
-  <p>Right boundary: +65 cm</p>
-  <p>Maximum range: 10 metres</p>
 </div>
 
-<h3>Detected Objects</h3>
-<div id="objectList">No objects detected.</div>
+<script>
 
-<p class="warning">
-Distance readings are approximate. Validate camera geometry and
-ground measurements before using this system on a moving robot.
-</p>
+// ------------------------------------
+// ELEMENTS
+// ------------------------------------
 
-<script type="module">
+const startBtn = document.getElementById("start");
+const stopBtn = document.getElementById("stop");
+const statusText = document.getElementById("status");
+const info = document.getElementById("info");
 
-import { pipeline } from
-"https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.2";
-
-// ===================================
-// 1. SETTINGS
-// ===================================
-
-const CAMERA_HEIGHT = 0.50;
-const CORRIDOR_WIDTH = 1.30;
-const HALF_WIDTH = CORRIDOR_WIDTH / 2;
-
-const MAX_DISTANCE = 10;
-
-// Example camera settings.
-// Replace with measured phone-camera values.
-const CAMERA_PITCH_DEG = 15;
-const CAMERA_HFOV_DEG = 70;
-
-const DETECTION_THRESHOLD = 0.55;
-const DETECTION_INTERVAL = 700;
-
-// ===================================
-// 2. HTML ELEMENTS
-// ===================================
-
-const video = document.getElementById("camera");
 const canvas = document.getElementById("overlay");
 const ctx = canvas.getContext("2d");
 
-const statusBox = document.getElementById("status");
-const objectList = document.getElementById("objectList");
-
-const startBtn = document.getElementById("startBtn");
-const stopBtn = document.getElementById("stopBtn");
-
-// ===================================
-// 3. VARIABLES
-// ===================================
-
-let detector = null;
-let cameraStream = null;
+let xrSession = null;
+let xrRefSpace = null;
 let running = false;
-let processing = false;
 
-let detections = [];
-let selectedObject = -1;
+// ------------------------------------
+// DEPTH GRID SETTINGS
+// ------------------------------------
 
-// ===================================
-// 4. CAMERA MATH
-// ===================================
+// Number of depth samples across the screen.
 
-const radians = d => d * Math.PI / 180;
+const GRID_W = 36;
+const GRID_H = 24;
 
-const pitch = radians(CAMERA_PITCH_DEG);
-const hfov = radians(CAMERA_HFOV_DEG);
+// Minimum number of connected samples
+// needed to display a region.
 
-function getCameraParameters() {
+const MIN_REGION_SIZE = 4;
 
-  const width = video.videoWidth;
-  const height = video.videoHeight;
+// Maximum depth difference between
+// connected samples, in metres.
 
-  const fx = width / (2 * Math.tan(hfov / 2));
+const DEPTH_THRESHOLD = 0.45;
 
-  const vfov = 2 * Math.atan(
-    Math.tan(hfov / 2) * height / width
-  );
+// ------------------------------------
+// CANVAS SIZE
+// ------------------------------------
 
-  const fy = height / (2 * Math.tan(vfov / 2));
+function resizeCanvas() {
 
-  return {
-    width,
-    height,
-    cx: width / 2,
-    cy: height / 2,
-    fx,
-    fy
-  };
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+
 }
 
-// ===================================
-// 5. PIXEL TO GROUND DISTANCE
-// ===================================
+window.addEventListener("resize", resizeCanvas);
 
-function pixelToGround(u, v, camera) {
+resizeCanvas();
 
-  const angle =
-    pitch + Math.atan((v - camera.cy) / camera.fy);
+// ------------------------------------
+// STATUS
+// ------------------------------------
 
-  if (angle <= 0) return null;
+function setStatus(message, color = "#facc15") {
 
-  const forward =
-    CAMERA_HEIGHT / Math.tan(angle);
+  statusText.textContent = message;
+  statusText.style.color = color;
 
-  if (
-    !Number.isFinite(forward) ||
-    forward <= 0 ||
-    forward > MAX_DISTANCE
-  ) {
-    return null;
-  }
-
-  const lateral =
-    forward * (u - camera.cx) / camera.fx;
-
-  return {
-    x: lateral,
-    y: forward,
-    distance: Math.hypot(lateral, forward)
-  };
 }
 
-// ===================================
-// 6. CORRIDOR FILTER
-// ===================================
+// ------------------------------------
+// START AR
+// ------------------------------------
 
-function isInsideCorridor(box, camera) {
-
-  const left = pixelToGround(
-    box.xmin, box.ymax, camera
-  );
-
-  const right = pixelToGround(
-    box.xmax, box.ymax, camera
-  );
-
-  if (!left || !right) return false;
-
-  const objectLeft = Math.min(left.x, right.x);
-  const objectRight = Math.max(left.x, right.x);
-
-  return (
-    objectLeft <= HALF_WIDTH &&
-    objectRight >= -HALF_WIDTH
-  );
-}
-
-// ===================================
-// 7. DRAW LABEL
-// ===================================
-
-function drawText(text, x, y, color) {
-
-  ctx.font = "bold 15px Arial";
-
-  ctx.lineWidth = 4;
-  ctx.strokeStyle = "black";
-  ctx.strokeText(text, x, y);
-
-  ctx.fillStyle = color;
-  ctx.fillText(text, x, y);
-}
-
-// ===================================
-// 8. DRAW CORRIDOR
-// ===================================
-
-function drawCorridor(camera) {
-
-  function project(x, y) {
-
-    const u = camera.cx + camera.fx * x / y;
-
-    const angle =
-      Math.atan(CAMERA_HEIGHT / y) - pitch;
-
-    const v = camera.cy +
-      camera.fy * Math.tan(angle);
-
-    return { x: u, y: v };
-  }
-
-  const leftNear = project(-HALF_WIDTH, 1);
-  const leftFar = project(-HALF_WIDTH, MAX_DISTANCE);
-
-  const rightNear = project(HALF_WIDTH, 1);
-  const rightFar = project(HALF_WIDTH, MAX_DISTANCE);
-
-  ctx.strokeStyle = "#00ff66";
-  ctx.lineWidth = 4;
-
-  ctx.beginPath();
-  ctx.moveTo(leftNear.x, leftNear.y);
-  ctx.lineTo(leftFar.x, leftFar.y);
-  ctx.stroke();
-
-  ctx.beginPath();
-  ctx.moveTo(rightNear.x, rightNear.y);
-  ctx.lineTo(rightFar.x, rightFar.y);
-  ctx.stroke();
-
-  drawText("LEFT -65 cm", 10, 25, "#00ff66");
-
-  drawText(
-    "RIGHT +65 cm",
-    camera.width - 150,
-    25,
-    "#00ff66"
-  );
-
-  ctx.beginPath();
-  ctx.moveTo(camera.cx, 0);
-  ctx.lineTo(camera.cx, camera.height);
-  ctx.strokeStyle = "#00d9ff";
-  ctx.lineWidth = 2;
-  ctx.setLineDash([8, 8]);
-  ctx.stroke();
-  ctx.setLineDash([]);
-}
-
-// ===================================
-// 9. DRAW 4m AND 6m LINES
-// ===================================
-
-function drawReferenceLine(distance, camera, color, label) {
-
-  const angle =
-    Math.atan(CAMERA_HEIGHT / distance) - pitch;
-
-  const v =
-    camera.cy + camera.fy * Math.tan(angle);
-
-  if (v < 0 || v > camera.height) return;
-
-  ctx.beginPath();
-  ctx.moveTo(0, v);
-  ctx.lineTo(camera.width, v);
-
-  ctx.strokeStyle = color;
-  ctx.lineWidth = 3;
-  ctx.setLineDash([12, 7]);
-  ctx.stroke();
-  ctx.setLineDash([]);
-
-  drawText(label, 10, v - 8, color);
-}
-
-// ===================================
-// 10. DRAW OBJECTS
-// ===================================
-
-function drawObjects() {
-
-  detections.forEach((item, index) => {
-
-    const b = item.box;
-
-    const color =
-      index === selectedObject ? "#00e5ff" : "#ff4040";
-
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 3;
-
-    ctx.strokeRect(
-      b.xmin,
-      b.ymin,
-      b.xmax - b.xmin,
-      b.ymax - b.ymin
-    );
-
-    drawText(
-      `${item.label} ${item.distance.toFixed(2)} m`,
-      b.xmin,
-      Math.max(18, b.ymin - 8),
-      color
-    );
-  });
-}
-
-// ===================================
-// 11. OBJECT LIST
-// ===================================
-
-function updateObjectList() {
-
-  objectList.innerHTML = "";
-
-  if (detections.length === 0) {
-    objectList.textContent =
-      "No supported objects inside corridor.";
-    return;
-  }
-
-  detections.forEach((item, index) => {
-
-    const div = document.createElement("div");
-
-    div.className = "object-item";
-
-    if (index === selectedObject) {
-      div.classList.add("selected");
-    }
-
-    div.textContent =
-      `${item.label} - ${item.distance.toFixed(2)} metres`;
-
-    div.onclick = () => {
-      selectedObject = index;
-      updateObjectList();
-    };
-
-    objectList.appendChild(div);
-  });
-}
-
-// ===================================
-// 12. AI OBJECT DETECTION
-// ===================================
-
-async function detectObjects() {
-
-  if (!running || processing || !detector) return;
-
-  processing = true;
+startBtn.onclick = async function() {
 
   try {
 
-    const camera = getCameraParameters();
+    if (!navigator.xr) {
 
-    const workCanvas = document.createElement("canvas");
-
-    const scale = Math.min(
-      640 / camera.width,
-      480 / camera.height,
-      1
-    );
-
-    workCanvas.width = Math.round(camera.width * scale);
-    workCanvas.height = Math.round(camera.height * scale);
-
-    const workCtx = workCanvas.getContext("2d");
-
-    workCtx.drawImage(
-      video,
-      0,
-      0,
-      workCanvas.width,
-      workCanvas.height
-    );
-
-    const image = workCanvas.toDataURL("image/jpeg", 0.8);
-
-    const results = await detector(image, {
-      threshold: DETECTION_THRESHOLD
-    });
-
-    const found = [];
-
-    for (const result of results) {
-
-      const box = {
-        xmin: result.box.xmin / scale,
-        ymin: result.box.ymin / scale,
-        xmax: result.box.xmax / scale,
-        ymax: result.box.ymax / scale
-      };
-
-      const centerX =
-        (box.xmin + box.xmax) / 2;
-
-      const ground = pixelToGround(
-        centerX,
-        box.ymax,
-        camera
+      throw new Error(
+        "WebXR is not available in this browser."
       );
 
-      if (!ground) continue;
-
-      if (!isInsideCorridor(box, camera)) continue;
-
-      found.push({
-        label: result.label,
-        score: result.score,
-        box,
-        distance: ground.y,
-        lateral: ground.x
-      });
     }
 
-    detections = found;
+    const supported =
+      await navigator.xr.isSessionSupported("immersive-ar");
 
-    if (selectedObject >= detections.length) {
-      selectedObject = -1;
+    if (!supported) {
+
+      throw new Error(
+        "AR mode is not supported on this phone."
+      );
+
     }
 
-    statusBox.textContent =
-      `System running | ${detections.length} objects detected`;
+    setStatus("STARTING AR...");
 
-    updateObjectList();
+    xrSession = await navigator.xr.requestSession(
+      "immersive-ar",
+      {
+        requiredFeatures: [
+          "local",
+          "depth-sensing",
+          "dom-overlay"
+        ],
 
-  } catch (error) {
+        depthSensing: {
+          usagePreference: ["cpu-optimized"],
+          dataFormatPreference: ["luminance-alpha"]
+        },
 
-    console.error(error);
-    statusBox.textContent = error.message;
-
-  } finally {
-
-    processing = false;
-  }
-}
-
-// ===================================
-// 13. LIVE DISPLAY
-// ===================================
-
-function drawScreen() {
-
-  if (!running || video.readyState < 2) {
-    requestAnimationFrame(drawScreen);
-    return;
-  }
-
-  const camera = getCameraParameters();
-
-  canvas.width = camera.width;
-  canvas.height = camera.height;
-
-  ctx.clearRect(0, 0, camera.width, camera.height);
-
-  drawCorridor(camera);
-
-  drawReferenceLine(
-    4, camera, "#ffff00", "INNER FRAME 4.00m"
-  );
-
-  drawReferenceLine(
-    6, camera, "#ff00ff", "OUTER FRAME 6.00m"
-  );
-
-  drawObjects();
-
-  requestAnimationFrame(drawScreen);
-}
-
-// ===================================
-// 14. DETECTION LOOP
-// ===================================
-
-async function detectionLoop() {
-
-  if (!running) return;
-
-  await detectObjects();
-
-  if (running) {
-    setTimeout(detectionLoop, DETECTION_INTERVAL);
-  }
-}
-
-// ===================================
-// 15. START CAMERA
-// ===================================
-
-async function startCamera() {
-
-  try {
-
-    if (!detector) {
-      statusBox.textContent = "AI model is loading.";
-      return;
-    }
-
-    cameraStream =
-      await navigator.mediaDevices.getUserMedia({
-
-        audio: false,
-
-        video: {
-          facingMode: { ideal: "environment" },
-          width: { ideal: 1280 },
-          height: { ideal: 720 }
+        domOverlay: {
+          root: document.getElementById("app")
         }
+      }
+    );
 
-      });
-
-    video.srcObject = cameraStream;
-
-    await video.play();
+    xrRefSpace =
+      await xrSession.requestReferenceSpace("local");
 
     running = true;
 
-    statusBox.textContent = "Camera started.";
+    startBtn.style.display = "none";
+    stopBtn.style.display = "block";
 
-    requestAnimationFrame(drawScreen);
+    setStatus("MEASURING", "#4ade80");
 
-    detectionLoop();
+    xrSession.addEventListener("end", function() {
+
+      running = false;
+      xrSession = null;
+
+      startBtn.style.display = "block";
+      stopBtn.style.display = "none";
+
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      setStatus("STOPPED");
+
+    });
+
+    xrSession.requestAnimationFrame(measureFrame);
 
   } catch (error) {
 
     console.error(error);
 
-    statusBox.textContent =
-      "Camera error: " + error.message;
+    setStatus("NOT SUPPORTED", "#ef4444");
+
+    info.innerHTML =
+      "<b>Unable to start AR depth sensing.</b><br>" +
+      error.message +
+      "<br><br>Check that Chrome is updated, the site uses HTTPS, " +
+      "and Google Play Services for AR is available and supported.";
+
   }
+
+};
+
+// ------------------------------------
+// STOP AR
+// ------------------------------------
+
+stopBtn.onclick = async function() {
+
+  if (xrSession) {
+    await xrSession.end();
+  }
+
+};
+
+// ------------------------------------
+// TRANSFORM SCREEN COORDINATES
+// INTO DEPTH BUFFER COORDINATES
+// ------------------------------------
+
+function transformPoint(matrix, u, v) {
+
+  const x =
+    matrix[0] * u +
+    matrix[4] * v +
+    matrix[12];
+
+  const y =
+    matrix[1] * u +
+    matrix[5] * v +
+    matrix[13];
+
+  const w =
+    matrix[3] * u +
+    matrix[7] * v +
+    matrix[15];
+
+  if (!w) return null;
+
+  return {
+    x: x / w,
+    y: y / w
+  };
+
 }
 
-// ===================================
-// 16. STOP CAMERA
-// ===================================
+// ------------------------------------
+// READ DEPTH DATA
+// ------------------------------------
 
-function stopCamera() {
+function readDepthGrid(frame, view) {
 
-  running = false;
+  const depthInfo = frame.getDepthInformation(view);
 
-  if (cameraStream) {
-
-    cameraStream.getTracks().forEach(track => {
-      track.stop();
-    });
-
-    cameraStream = null;
+  if (!depthInfo) {
+    return null;
   }
 
-  video.srcObject = null;
+  const grid = [];
 
-  detections = [];
-  selectedObject = -1;
+  const transform =
+    depthInfo.normDepthBufferFromNormView.matrix;
+
+  for (let y = 0; y < GRID_H; y++) {
+
+    for (let x = 0; x < GRID_W; x++) {
+
+      const u = (x + 0.5) / GRID_W;
+      const v = (y + 0.5) / GRID_H;
+
+      const point = transformPoint(transform, u, v);
+
+      if (!point) {
+        grid.push(NaN);
+        continue;
+      }
+
+      let depth = NaN;
+
+      try {
+
+        depth = depthInfo.getDepthInMeters(
+          point.x,
+          point.y
+        );
+
+      } catch (error) {
+
+        depth = NaN;
+
+      }
+
+      // Ignore invalid and unreasonable readings.
+
+      if (
+        !Number.isFinite(depth) ||
+        depth <= 0 ||
+        depth > 20
+      ) {
+
+        depth = NaN;
+
+      }
+
+      grid.push(depth);
+
+    }
+
+  }
+
+  return grid;
+
+}
+
+// ------------------------------------
+// FIND CONNECTED DEPTH REGIONS
+// ------------------------------------
+
+function findRegions(grid) {
+
+  const visited = new Array(grid.length).fill(false);
+
+  const regions = [];
+
+  for (let i = 0; i < grid.length; i++) {
+
+    if (visited[i] || !Number.isFinite(grid[i])) {
+      continue;
+    }
+
+    const queue = [i];
+
+    visited[i] = true;
+
+    const points = [];
+
+    while (queue.length > 0) {
+
+      const current = queue.pop();
+
+      points.push(current);
+
+      const x = current % GRID_W;
+      const y = Math.floor(current / GRID_W);
+
+      const neighbours = [
+
+        [x - 1, y],
+        [x + 1, y],
+        [x, y - 1],
+        [x, y + 1]
+
+      ];
+
+      for (const [nx, ny] of neighbours) {
+
+        if (
+          nx < 0 ||
+          nx >= GRID_W ||
+          ny < 0 ||
+          ny >= GRID_H
+        ) {
+          continue;
+        }
+
+        const next = ny * GRID_W + nx;
+
+        if (visited[next]) continue;
+
+        const difference =
+          Math.abs(grid[current] - grid[next]);
+
+        if (difference <= DEPTH_THRESHOLD) {
+
+          visited[next] = true;
+          queue.push(next);
+
+        }
+
+      }
+
+    }
+
+    if (points.length >= MIN_REGION_SIZE) {
+
+      const depths = points
+        .map(index => grid[index])
+        .sort((a, b) => a - b);
+
+      const median =
+        depths[Math.floor(depths.length / 2)];
+
+      regions.push({
+        points,
+        distance: median
+      });
+
+    }
+
+  }
+
+  return regions;
+
+}
+
+// ------------------------------------
+// DRAW DISTANCE LABELS
+// ------------------------------------
+
+function drawRegions(regions) {
 
   ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-  objectList.textContent = "Camera stopped.";
+  const cellW = canvas.width / GRID_W;
+  const cellH = canvas.height / GRID_H;
 
-  statusBox.textContent = "System stopped.";
-}
+  const colors = [
+    "#22d3ee",
+    "#4ade80",
+    "#facc15",
+    "#fb923c",
+    "#c084fc",
+    "#f472b6"
+  ];
 
-// ===================================
-// 17. SELECT OBJECT BY TOUCH
-// ===================================
+  let objectNumber = 0;
 
-canvas.addEventListener("click", event => {
+  for (const region of regions) {
 
-  if (!running) return;
+    objectNumber++;
 
-  const rect = canvas.getBoundingClientRect();
+    let minX = GRID_W;
+    let minY = GRID_H;
 
-  const x =
-    (event.clientX - rect.left) *
-    canvas.width / rect.width;
+    let maxX = 0;
+    let maxY = 0;
 
-  const y =
-    (event.clientY - rect.top) *
-    canvas.height / rect.height;
+    let sumX = 0;
+    let sumY = 0;
 
-  selectedObject = detections.findIndex(item => {
+    for (const index of region.points) {
 
-    const b = item.box;
+      const x = index % GRID_W;
+      const y = Math.floor(index / GRID_W);
 
-    return (
-      x >= b.xmin &&
-      x <= b.xmax &&
-      y >= b.ymin &&
-      y <= b.ymax
+      minX = Math.min(minX, x);
+      minY = Math.min(minY, y);
+
+      maxX = Math.max(maxX, x);
+      maxY = Math.max(maxY, y);
+
+      sumX += x;
+      sumY += y;
+
+    }
+
+    const centerX =
+      (sumX / region.points.length + 0.5) * cellW;
+
+    const centerY =
+      (sumY / region.points.length + 0.5) * cellH;
+
+    const left = minX * cellW;
+    const top = minY * cellH;
+
+    const width =
+      (maxX - minX + 1) * cellW;
+
+    const height =
+      (maxY - minY + 1) * cellH;
+
+    const color =
+      colors[(objectNumber - 1) % colors.length];
+
+    // Draw approximate region boundary.
+
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+
+    ctx.strokeRect(left, top, width, height);
+
+    // Draw distance label.
+
+    const label =
+      "Object " + objectNumber +
+      " : " + region.distance.toFixed(2) + " m";
+
+    ctx.font = "bold 13px Arial";
+
+    const textWidth =
+      ctx.measureText(label).width;
+
+    const labelX = Math.max(
+      5,
+      Math.min(centerX - textWidth / 2, canvas.width - textWidth - 10)
     );
 
-  });
+    const labelY = Math.max(65, top - 8);
 
-  updateObjectList();
-});
+    ctx.fillStyle = "#111827";
+    ctx.fillRect(
+      labelX - 5,
+      labelY - 19,
+      textWidth + 10,
+      25
+    );
 
-// ===================================
-// 18. BUTTONS
-// ===================================
+    ctx.fillStyle = color;
 
-startBtn.addEventListener("click", startCamera);
-stopBtn.addEventListener("click", stopCamera);
+    ctx.fillText(
+      label,
+      labelX,
+      labelY - 2
+    );
 
-// ===================================
-// 19. LOAD PRETRAINED MODEL
-// ===================================
+  }
 
-async function initialize() {
+  return objectNumber;
+
+}
+
+// ------------------------------------
+// MAIN REAL-TIME LOOP
+// ------------------------------------
+
+let lastUpdate = 0;
+
+function measureFrame(time, frame) {
+
+  if (!running || !xrSession) return;
+
+  xrSession.requestAnimationFrame(measureFrame);
+
+  // Limit processing to approximately 5 updates per second.
+
+  if (time - lastUpdate < 200) return;
+
+  lastUpdate = time;
+
+  const pose = frame.getViewerPose(xrRefSpace);
+
+  if (!pose) return;
+
+  const view = pose.views[0];
+
+  if (!view) return;
 
   try {
 
-    statusBox.textContent =
-      "Downloading AI object detection model...";
+    const grid = readDepthGrid(frame, view);
 
-    detector = await pipeline(
-      "object-detection",
-      "Xenova/detr-resnet-50"
-    );
+    if (!grid) {
 
-    statusBox.textContent =
-      "AI model ready. Press START CAMERA.";
+      setStatus("WAITING FOR DEPTH");
+
+      info.innerHTML =
+        "Waiting for depth information from the phone.";
+
+      return;
+
+    }
+
+    const regions = findRegions(grid);
+
+    const count = drawRegions(regions);
+
+    setStatus("LIVE MEASUREMENT", "#4ade80");
+
+    const nearest = regions.length
+      ? Math.min(...regions.map(r => r.distance))
+      : null;
+
+    let html =
+      "<b>Distance Meter: LIVE</b><br>" +
+      "Depth regions detected: " + count + "<br>";
+
+    if (nearest !== null) {
+
+      html +=
+        "Nearest measured region: <b>" +
+        nearest.toFixed(2) + " m</b><br>";
+
+    } else {
+
+      html += "No valid depth regions found.<br>";
+
+    }
+
+    for (let i = 0; i < regions.length; i++) {
+
+      html +=
+        "Object " + (i + 1) +
+        " : <b>" +
+        regions[i].distance.toFixed(2) +
+        " m</b><br>";
+
+    }
+
+    info.innerHTML = html;
 
   } catch (error) {
 
     console.error(error);
 
-    statusBox.textContent =
-      "Model loading failed: " + error.message;
-  }
-}
+    setStatus("DEPTH ERROR", "#ef4444");
 
-initialize();
+    info.innerHTML =
+      "Unable to read depth data: " + error.message;
+
+  }
+
+}
 
 </script>
 
