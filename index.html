@@ -1,739 +1,430 @@
 
 <!DOCTYPE html>
-<html lang="en">
+<html>
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Distance Meter</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ESP32 Autonomous Robot</title>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
 
 <style>
-* { box-sizing: border-box; }
-
 body {
-  margin: 0;
-  background: #080d17;
+  background: #101827;
   color: white;
-  font-family: Arial, sans-serif;
+  font-family: Arial;
+  text-align: center;
+  margin: 10px;
 }
-
-header {
-  position: absolute;
-  z-index: 5;
-  top: 0;
-  width: 100%;
-  padding: 18px;
-  display: flex;
-  justify-content: space-between;
-  background: linear-gradient(#000b, transparent);
-}
-
-h2 { margin: 0; font-size: 19px; }
-
-#status {
-  color: #facc15;
-  font-size: 12px;
-}
-
-#camera {
-  position: fixed;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  background: #111827;
-}
-
-#overlay {
-  position: fixed;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
-}
-
-#controls {
-  position: fixed;
-  bottom: 20px;
-  left: 0;
-  right: 0;
-  z-index: 6;
-  display: flex;
-  justify-content: center;
-  gap: 12px;
-}
-
 button {
-  padding: 15px 22px;
-  border: 0;
-  border-radius: 12px;
-  background: #16a34a;
+  padding: 13px;
+  margin: 5px;
+  border: none;
+  border-radius: 8px;
+  background: #1687ff;
   color: white;
-  font-weight: bold;
   font-size: 15px;
 }
-
-#stop { background: #dc2626; display: none; }
-
-#info {
-  position: fixed;
-  z-index: 5;
-  bottom: 85px;
-  left: 12px;
-  right: 12px;
-  max-height: 150px;
-  overflow: auto;
-  padding: 12px;
-  border-radius: 12px;
-  background: #101827e8;
-  font-size: 13px;
-  line-height: 1.6;
-}
-
-#info b { color: #4ade80; }
-
-#loading {
-  position: fixed;
-  z-index: 10;
-  inset: 0;
-  background: #080d17;
-  display: none;
-  align-items: center;
-  justify-content: center;
-  text-align: center;
-  padding: 25px;
-}
-
-#loadingBox {
-  max-width: 350px;
-}
-
-#progress {
+video {
   width: 100%;
-  height: 7px;
-  background: #334155;
+  max-width: 480px;
   border-radius: 10px;
-  margin-top: 15px;
 }
-
-#bar {
-  width: 0%;
-  height: 100%;
-  background: #22c55e;
+canvas {
+  display: none;
+}
+.panel {
+  background: #202d40;
+  margin: 10px auto;
+  padding: 12px;
   border-radius: 10px;
+  max-width: 480px;
+}
+#objects {
+  text-align: left;
+  line-height: 1.8;
 }
 </style>
 </head>
 
 <body>
 
-<header>
-  <h2>📏 DISTANCE METER</h2>
-  <span id="status">READY</span>
-</header>
+<h2>Autonomous Robot Dashboard</h2>
 
-<video id="camera" autoplay playsinline muted></video>
-<canvas id="overlay"></canvas>
+<button onclick="connectBLE()">Connect ESP32</button>
+<button onclick="startCamera()">Start Camera</button>
+<button onclick="stopRobot()">Emergency Stop</button>
 
-<div id="info">
-  Press START to open the rear camera and load the AI model.
+<p id="bleStatus">BLE: Disconnected</p>
+<p id="modelStatus">AI: Loading model...</p>
+
+<video id="video" autoplay playsinline muted></video>
+<canvas id="canvas"></canvas>
+
+<div class="panel">
+<h3>Line Following</h3>
+<p id="lineStatus">Waiting...</p>
+<p id="linePosition">Position: --</p>
 </div>
 
-<div id="controls">
-  <button id="start">START</button>
-  <button id="stop">STOP</button>
+<div class="panel">
+<h3>Obstacle Detection</h3>
+<p id="near">NEAR: CLEAR</p>
+<p id="middle">MIDDLE: CLEAR</p>
+<p id="far">FAR: CLEAR</p>
+<div id="objects">No objects detected</div>
 </div>
 
-<div id="loading">
-  <div id="loadingBox">
-    <h2>Loading AI depth model</h2>
-    <p id="loadMessage">Downloading model for the first time...</p>
-    <div id="progress"><div id="bar"></div></div>
-  </div>
+<div class="panel">
+<h3>Robot Command</h3>
+<h2 id="command">STOP</h2>
 </div>
 
-<script type="module">
+<script>
 
-import { pipeline, env }
-  from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.2";
+const video = document.getElementById("video");
+const canvas = document.getElementById("canvas");
+const ctx = canvas.getContext("2d");
 
-// ----------------------------------
-// SETTINGS
-// ----------------------------------
+let model = null;
+let device = null;
+let txCharacteristic = null;
+let cameraStream = null;
 
-const MODEL = "Xenova/depth-anything-small-hf";
-
-const INPUT_WIDTH = 518;
-const INPUT_HEIGHT = 518;
-
-const GRID_W = 32;
-const GRID_H = 24;
-
-const MIN_REGION_SIZE = 5;
-const DEPTH_THRESHOLD = 0.13;
-
-const camera = document.getElementById("camera");
-const overlay = document.getElementById("overlay");
-const ctx = overlay.getContext("2d");
-
-const startBtn = document.getElementById("start");
-const stopBtn = document.getElementById("stop");
-
-const status = document.getElementById("status");
-const info = document.getElementById("info");
-
-const loading = document.getElementById("loading");
-const loadMessage = document.getElementById("loadMessage");
-const bar = document.getElementById("bar");
-
-let stream = null;
-let depthModel = null;
 let running = false;
-let processing = false;
-let timer = null;
+let busy = false;
 
-let imageCanvas = document.createElement("canvas");
-imageCanvas.width = INPUT_WIDTH;
-imageCanvas.height = INPUT_HEIGHT;
+let lastCommand = "";
+let lastSend = 0;
 
-let imageCtx = imageCanvas.getContext("2d", {
-  willReadFrequently: true
-});
+let predictions = [];
 
-// ----------------------------------
-// CANVAS SIZE
-// ----------------------------------
+let currentLine = "STOP";
+let currentNear = false;
+let currentMiddle = false;
+let currentFar = false;
 
-function resizeCanvas() {
-  overlay.width = window.innerWidth;
-  overlay.height = window.innerHeight;
+let objectLabels = [];
+
+// ---------------- AI MODEL ----------------
+
+async function loadModel() {
+  try {
+    model = await cocoSsd.load();
+    document.getElementById("modelStatus").innerText =
+      "AI Model: Ready";
+  } catch(e) {
+    document.getElementById("modelStatus").innerText =
+      "AI model loading failed";
+    console.error(e);
+  }
 }
 
-window.addEventListener("resize", resizeCanvas);
-resizeCanvas();
+loadModel();
 
-// ----------------------------------
-// STATUS
-// ----------------------------------
+// ---------------- BLE CONNECTION ----------------
 
-function setStatus(message, color = "#facc15") {
-  status.textContent = message;
-  status.style.color = color;
+const SERVICE = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+const RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
+
+async function connectBLE() {
+  try {
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{services: [SERVICE]}]
+    });
+
+    device.addEventListener(
+      "gattserverdisconnected",
+      disconnected
+    );
+
+    const server = await device.gatt.connect();
+
+    const service = await server.getPrimaryService(SERVICE);
+
+    txCharacteristic =
+      await service.getCharacteristic(RX);
+
+    document.getElementById("bleStatus").innerText =
+      "BLE: Connected to " + device.name;
+
+  } catch(e) {
+    alert("BLE connection failed: " + e);
+  }
 }
 
-// ----------------------------------
-// CAMERA
-// ----------------------------------
+function disconnected() {
+  txCharacteristic = null;
+  lastCommand = "";
+  document.getElementById("bleStatus").innerText =
+    "BLE: Disconnected";
+}
+
+// ---------------- SEND COMMAND ----------------
+
+async function sendCommand(command) {
+
+  if (!txCharacteristic) return;
+
+  const now = Date.now();
+
+  // Send only when command changes,
+  // or refresh the command periodically.
+  if (command === lastCommand &&
+      now - lastSend < 300) return;
+
+  lastCommand = command;
+  lastSend = now;
+
+  try {
+    const data = new TextEncoder().encode(command + "\n");
+
+    await txCharacteristic.writeValue(data);
+
+  } catch(e) {
+    console.log("BLE send error", e);
+  }
+}
+
+// ---------------- CAMERA ----------------
 
 async function startCamera() {
 
-  if (!navigator.mediaDevices?.getUserMedia) {
-    throw new Error(
-      "Camera API unavailable. Open the website using HTTPS in Chrome."
-    );
-  }
-
-  stream = await navigator.mediaDevices.getUserMedia({
-    audio: false,
-    video: {
-      facingMode: { ideal: "environment" },
-      width: { ideal: 1280 },
-      height: { ideal: 720 }
-    }
-  });
-
-  camera.srcObject = stream;
-  await camera.play();
-}
-
-// ----------------------------------
-// LOAD AI MODEL
-// ----------------------------------
-
-async function loadModel() {
-
-  if (depthModel) return;
-
-  loading.style.display = "flex";
-  loadMessage.textContent =
-    "Downloading AI model. This may take some time on the first run.";
-
-  bar.style.width = "10%";
-
-  env.allowLocalModels = false;
-  env.useBrowserCache = true;
-
   try {
 
-    depthModel = await pipeline(
-      "depth-estimation",
-      MODEL,
-      {
-        progress_callback: (event) => {
-
-          if (event.status === "progress" &&
-              Number.isFinite(event.progress)) {
-
-            bar.style.width =
-              Math.round(event.progress) + "%";
-
-            loadMessage.textContent =
-              "Downloading model: " +
-              Math.round(event.progress) + "%";
-
-          }
-        }
-      }
-    );
-
-  } finally {
-
-    loading.style.display = "none";
-
-  }
-}
-
-// ----------------------------------
-// COPY CAMERA FRAME
-// ----------------------------------
-
-function captureFrame() {
-
-  const vw = camera.videoWidth;
-  const vh = camera.videoHeight;
-
-  if (!vw || !vh) return false;
-
-  // Crop to match the square model input.
-
-  const side = Math.min(vw, vh);
-
-  const sx = (vw - side) / 2;
-  const sy = (vh - side) / 2;
-
-  imageCtx.drawImage(
-    camera,
-    sx, sy, side, side,
-    0, 0, INPUT_WIDTH, INPUT_HEIGHT
-  );
-
-  return true;
-}
-
-// ----------------------------------
-// DEPTH ESTIMATION
-// ----------------------------------
-
-async function estimateDepth() {
-
-  if (!captureFrame()) return null;
-
-  const output = await depthModel(imageCanvas);
-
-  const tensor = output.predicted_depth;
-
-  const values = tensor.data;
-
-  const dims = tensor.dims;
-
-  const height = dims[dims.length - 2];
-  const width = dims[dims.length - 1];
-
-  if (!width || !height || !values?.length) {
-    throw new Error("Invalid depth model output.");
-  }
-
-  return {
-    values,
-    width,
-    height
-  };
-}
-
-// ----------------------------------
-// SAMPLE DEPTH GRID
-// ----------------------------------
-
-function createGrid(depth) {
-
-  const grid = [];
-
-  for (let gy = 0; gy < GRID_H; gy++) {
-
-    for (let gx = 0; gx < GRID_W; gx++) {
-
-      const px = Math.min(
-        depth.width - 1,
-        Math.floor((gx + 0.5) * depth.width / GRID_W)
-      );
-
-      const py = Math.min(
-        depth.height - 1,
-        Math.floor((gy + 0.5) * depth.height / GRID_H)
-      );
-
-      const value =
-        depth.values[py * depth.width + px];
-
-      grid.push(Number.isFinite(value) ? value : NaN);
-
-    }
-  }
-
-  return grid;
-}
-
-// ----------------------------------
-// NORMALIZE RELATIVE DEPTH
-// ----------------------------------
-
-function normalizeGrid(grid) {
-
-  const valid = grid.filter(Number.isFinite);
-
-  if (valid.length < 10) return null;
-
-  valid.sort((a, b) => a - b);
-
-  const low = valid[Math.floor(valid.length * 0.05)];
-  const high = valid[Math.floor(valid.length * 0.95)];
-
-  if (high - low < 0.000001) return null;
-
-  return grid.map(value => {
-
-    if (!Number.isFinite(value)) return NaN;
-
-    return Math.max(
-      0,
-      Math.min(1, (value - low) / (high - low))
-    );
-
-  });
-}
-
-// ----------------------------------
-// FIND DEPTH REGIONS
-// ----------------------------------
-
-function findRegions(grid) {
-
-  const visited = new Array(grid.length).fill(false);
-  const regions = [];
-
-  for (let i = 0; i < grid.length; i++) {
-
-    if (visited[i] || !Number.isFinite(grid[i])) continue;
-
-    const queue = [i];
-    const points = [];
-
-    visited[i] = true;
-
-    while (queue.length) {
-
-      const current = queue.pop();
-
-      points.push(current);
-
-      const x = current % GRID_W;
-      const y = Math.floor(current / GRID_W);
-
-      const neighbours = [
-        [x - 1, y],
-        [x + 1, y],
-        [x, y - 1],
-        [x, y + 1]
-      ];
-
-      for (const [nx, ny] of neighbours) {
-
-        if (
-          nx < 0 || nx >= GRID_W ||
-          ny < 0 || ny >= GRID_H
-        ) continue;
-
-        const next = ny * GRID_W + nx;
-
-        if (visited[next]) continue;
-        if (!Number.isFinite(grid[next])) continue;
-
-        if (
-          Math.abs(grid[current] - grid[next])
-          <= DEPTH_THRESHOLD
-        ) {
-
-          visited[next] = true;
-          queue.push(next);
-
-        }
-      }
+    if (!navigator.mediaDevices) {
+      throw new Error("Open this website using HTTPS");
     }
 
-    if (points.length >= MIN_REGION_SIZE) {
-
-      const scores = points.map(i => grid[i]);
-
-      const average =
-        scores.reduce((a, b) => a + b, 0) / scores.length;
-
-      regions.push({
-        points,
-        score: average
+    cameraStream =
+      await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: "environment",
+          width: {ideal: 640},
+          height: {ideal: 480}
+        },
+        audio: false
       });
 
-    }
-  }
+    video.srcObject = cameraStream;
 
-  return regions;
-}
+    await video.play();
 
-// ----------------------------------
-// DRAW REGIONS ON CAMERA
-// ----------------------------------
-
-function drawRegions(regions) {
-
-  ctx.clearRect(0, 0, overlay.width, overlay.height);
-
-  const cellW = overlay.width / GRID_W;
-  const cellH = overlay.height / GRID_H;
-
-  const colors = [
-    "#22d3ee",
-    "#4ade80",
-    "#facc15",
-    "#fb923c",
-    "#c084fc",
-    "#f472b6"
-  ];
-
-  const results = [];
-
-  regions.forEach((region, index) => {
-
-    let minX = GRID_W;
-    let minY = GRID_H;
-    let maxX = 0;
-    let maxY = 0;
-
-    for (const i of region.points) {
-
-      const x = i % GRID_W;
-      const y = Math.floor(i / GRID_W);
-
-      minX = Math.min(minX, x);
-      minY = Math.min(minY, y);
-      maxX = Math.max(maxX, x);
-      maxY = Math.max(maxY, y);
-
-    }
-
-    const left = minX * cellW;
-    const top = minY * cellH;
-
-    const width = (maxX - minX + 1) * cellW;
-    const height = (maxY - minY + 1) * cellH;
-
-    const color = colors[index % colors.length];
-
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 2;
-
-    ctx.strokeRect(left, top, width, height);
-
-    const label =
-      "Region " + (index + 1) +
-      " | " + Math.round(region.score * 100) + "/100";
-
-    ctx.font = "bold 12px Arial";
-
-    const textWidth = ctx.measureText(label).width;
-
-    const labelX = Math.max(
-      4,
-      Math.min(left, overlay.width - textWidth - 12)
-    );
-
-    const labelY = Math.max(70, top);
-
-    ctx.fillStyle = "#111827";
-
-    ctx.fillRect(
-      labelX,
-      labelY,
-      textWidth + 10,
-      23
-    );
-
-    ctx.fillStyle = color;
-
-    ctx.fillText(
-      label,
-      labelX + 5,
-      labelY + 16
-    );
-
-    results.push({
-      score: region.score,
-      size: region.points.length
-    });
-
-  });
-
-  return results;
-}
-
-// ----------------------------------
-// RUN AI CONTINUOUSLY
-// ----------------------------------
-
-async function processFrame() {
-
-  if (!running || processing) return;
-
-  processing = true;
-
-  try {
-
-    const depth = await estimateDepth();
-
-    if (!depth) return;
-
-    const grid = createGrid(depth);
-
-    const normalized = normalizeGrid(grid);
-
-    if (!normalized) {
-      throw new Error("Depth values are unavailable.");
-    }
-
-    const regions = findRegions(normalized);
-
-    const results = drawRegions(regions);
-
-    setStatus("AI DEPTH ACTIVE", "#4ade80");
-
-    let html =
-      "<b>Relative depth analysis</b><br>" +
-      "Depth regions: " + results.length + "<br>" +
-      "<small>Scores indicate relative depth, NOT metres.</small><br>";
-
-    results.forEach((region, i) => {
-
-      html +=
-        "Region " + (i + 1) +
-        " : <b>" +
-        Math.round(region.score * 100) +
-        "/100</b><br>";
-
-    });
-
-    info.innerHTML = html;
-
-  } catch (error) {
-
-    console.error(error);
-
-    setStatus("PROCESSING ERROR", "#ef4444");
-
-    info.textContent = error.message;
-
-  } finally {
-
-    processing = false;
-
-  }
-}
-
-// ----------------------------------
-// START BUTTON
-// ----------------------------------
-
-startBtn.onclick = async function() {
-
-  startBtn.disabled = true;
-
-  try {
-
-    setStatus("OPENING CAMERA");
-
-    await startCamera();
-
-    setStatus("CAMERA ON", "#4ade80");
-
-    await loadModel();
+    canvas.width = 320;
+    canvas.height = 240;
 
     running = true;
 
-    startBtn.style.display = "none";
-    stopBtn.style.display = "block";
+    processCamera();
 
-    info.innerHTML =
-      "<b>AI started.</b><br>Analysing the camera view...";
+  } catch(e) {
+    alert("Camera error: " + e.message);
+  }
+}
 
-    processFrame();
+// ---------------- BLACK LINE DETECTION ----------------
 
-    timer = setInterval(processFrame, 1200);
+function detectLine() {
 
-  } catch (error) {
+  ctx.drawImage(video, 0, 0, 320, 240);
 
-    console.error(error);
+  const image = ctx.getImageData(0, 150, 320, 90);
 
-    setStatus("ERROR", "#ef4444");
+  const data = image.data;
 
-    info.textContent =
-      error.name + ": " + error.message;
+  let sumX = 0;
+  let count = 0;
 
-    stopCamera();
+  // Detect black pixels in bottom region.
+  for(let y = 0; y < 90; y += 2) {
 
-  } finally {
+    for(let x = 0; x < 320; x += 2) {
 
-    startBtn.disabled = false;
+      const i = (y * 320 + x) * 4;
+
+      const r = data[i];
+      const g = data[i+1];
+      const b = data[i+2];
+
+      const brightness = (r + g + b) / 3;
+
+      if(brightness < 65) {
+        sumX += x;
+        count++;
+      }
+    }
+  }
+
+  if(count < 8) {
+    currentLine = "STOP";
+    document.getElementById("lineStatus").innerText =
+      "Line not detected";
+    document.getElementById("linePosition").innerText =
+      "Position: --";
+    return;
+  }
+
+  const cx = sumX / count;
+
+  document.getElementById("linePosition").innerText =
+    "Position: " + Math.round(cx);
+
+  // Centre = 160 pixels.
+
+  if(cx < 125) {
+    currentLine = "LEFT";
+  }
+  else if(cx > 195) {
+    currentLine = "RIGHT";
+  }
+  else {
+    currentLine = "FORWARD";
+  }
+
+  document.getElementById("lineStatus").innerText =
+    currentLine;
+}
+
+// ---------------- OBJECT DETECTION ----------------
+
+async function detectObjects() {
+
+  if(!model || video.readyState < 2) return;
+
+  predictions = await model.detect(video);
+
+  currentNear = false;
+  currentMiddle = false;
+  currentFar = false;
+
+  objectLabels = [];
+
+  const height = video.videoHeight;
+
+  predictions.forEach(p => {
+
+    if(p.score < 0.55) return;
+
+    const [x, y, w, h] = p.bbox;
+
+    const centerY = y + h / 2;
+
+    let zone;
+
+    if(centerY > height * 0.67) {
+      zone = "NEAR";
+      currentNear = true;
+    }
+    else if(centerY > height * 0.33) {
+      zone = "MIDDLE";
+      currentMiddle = true;
+    }
+    else {
+      zone = "FAR";
+      currentFar = true;
+    }
+
+    objectLabels.push(
+      p.class + " (" +
+      Math.round(p.score * 100) + "%) - " + zone
+    );
+  });
+
+  document.getElementById("near").innerText =
+    currentNear ? "NEAR: OBJECT DETECTED" : "NEAR: CLEAR";
+
+  document.getElementById("middle").innerText =
+    currentMiddle ? "MIDDLE: OBJECT DETECTED" : "MIDDLE: CLEAR";
+
+  document.getElementById("far").innerText =
+    currentFar ? "FAR: OBJECT DETECTED" : "FAR: CLEAR";
+
+  document.getElementById("objects").innerHTML =
+    objectLabels.length ?
+    objectLabels.map(x => "<div>" + x + "</div>").join("") :
+    "No objects detected";
+}
+
+// ---------------- ROBOT DECISION ----------------
+
+function makeDecision() {
+
+  let command;
+
+  // Highest priority: near object.
+  if(currentNear) {
+    command = "STOP";
+  }
+
+  // Middle object: stop for safe path planning.
+  else if(currentMiddle) {
+    command = "STOP";
+  }
+
+  // Far object: proceed cautiously.
+  else if(currentFar) {
+
+    if(currentLine === "LEFT") command = "LEFT";
+    else if(currentLine === "RIGHT") command = "RIGHT";
+    else if(currentLine === "FORWARD") command = "SLOW";
+    else command = "STOP";
 
   }
-};
 
-// ----------------------------------
-// STOP CAMERA
-// ----------------------------------
+  // No obstacles: follow the line.
+  else {
+    command = currentLine;
+  }
 
-function stopCamera() {
+  document.getElementById("command").innerText = command;
+
+  sendCommand(command);
+}
+
+// ---------------- MAIN LOOP ----------------
+
+async function processCamera() {
+
+  if(!running || busy) return;
+
+  busy = true;
+
+  try {
+
+    detectLine();
+
+    await detectObjects();
+
+    makeDecision();
+
+  } catch(e) {
+    console.log(e);
+    await sendCommand("STOP");
+  }
+
+  busy = false;
+
+  if(running) {
+    setTimeout(processCamera, 200);
+  }
+}
+
+// ---------------- EMERGENCY STOP ----------------
+
+async function stopRobot() {
 
   running = false;
 
-  if (timer) {
-    clearInterval(timer);
-    timer = null;
+  await sendCommand("STOP");
+
+  if(cameraStream) {
+    cameraStream.getTracks().forEach(t => t.stop());
   }
 
-  if (stream) {
+  video.srcObject = null;
 
-    stream.getTracks().forEach(track => track.stop());
-
-    stream = null;
-
-  }
-
-  camera.srcObject = null;
-
-  ctx.clearRect(0, 0, overlay.width, overlay.height);
-
-  stopBtn.style.display = "none";
-  startBtn.style.display = "block";
-
-  setStatus("STOPPED");
-
-  info.textContent = "Camera stopped.";
-
+  document.getElementById("command").innerText = "STOP";
 }
-
-stopBtn.onclick = stopCamera;
-
-// ----------------------------------
-// CLEAN UP
-// ----------------------------------
-
-window.addEventListener("pagehide", stopCamera);
 
 </script>
 
