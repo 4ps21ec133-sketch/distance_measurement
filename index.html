@@ -54,7 +54,7 @@ td,th{padding:5px;text-align:center;border-bottom:1px solid #2c3b4a}
     <div class="chip"><b>Last sent</b><span id="sSent">--</span></div>
     <div class="chip"><b>Camera tilt</b><span id="sTilt">--</span></div>
     <div class="chip"><b>Nearest obstacle</b><span id="sObs">--</span></div>
-    <div class="chip"><b>Physical black line</b><span id="sLane">--</span></div>
+    <div class="chip"><b>Physical black line (Hough)</b><span id="sLane">--</span></div>
   </div>
 </div>
 <div class="card">
@@ -64,7 +64,7 @@ td,th{padding:5px;text-align:center;border-bottom:1px solid #2c3b4a}
     <tr><td>Middle 3–6 m</td><td id="o1">0</td><td id="f1">--</td><td id="b1">--</td></tr>
     <tr><td>Far 6–10 m</td><td id="o2">0</td><td id="f2">--</td><td id="b2">--</td></tr>
   </table>
-  <p class="small">FORWARD only when a physical black line is reliably detected in the lower camera region (LINE DETECTED) AND the near zone is clear. NO LINE, LINE LOST, an uncertain line, a camera/AI failure or a blocked near zone = STOP. The line detector is plain image processing (grayscale + adaptive threshold + contour analysis) running on its own fast loop, independent of YOLO and SegFormer. A blocked near zone stops the robot, then it checks the left/right near sectors and automatically turns 20-25&deg; (measured with the phone gyroscope) toward a clear side, or stays stopped if both are blocked. Middle and far obstacles are displayed only. The zone trapezoids are obstacle zones, not lane boundaries. Red pixels on the video = dark candidates, green = the accepted line.</p>
+  <p class="small">FORWARD only when a physical black line is reliably detected in the lower camera region (LINE DETECTED) AND the near zone is clear. NO LINE, LINE LOST, an uncertain line, a camera/AI failure or a blocked near zone = STOP. The line detector is plain image processing (grayscale + adaptive threshold + Hough transform) running on its own fast loop, independent of YOLO and SegFormer. A blocked near zone stops the robot, then it checks the left/right near sectors and automatically turns 20-25&deg; (measured with the phone gyroscope) toward a clear side, or stays stopped if both are blocked. Middle and far obstacles are displayed only. The zone trapezoids are obstacle zones, not lane boundaries. Red pixels on the video = dark candidates, green = pixels accepted by the Hough line, yellow = fitted line, white dots = points that voted for it.</p>
 </div>
 <div class="card"><div id="log"></div></div>
 
@@ -161,7 +161,7 @@ const CFG={
   FORWARD_MS:600,                 // FORWARD is valid only this long after a fresh clear result
   SETTLE_MS:250,                  // wait after a move before taking the next picture
   MAX_AGE:800, HB:250,
-  // ---- physical black-line detection (plain image processing on the live video, runs on its own fast loop, no AI) ----
+  // ---- physical black-line detection (grayscale + adaptive threshold + Hough transform, own fast loop, no AI) ----
   LINE_INTERVAL_MS:70,            // line detector period (only new camera frames are processed)
   LINE_W:240,                     // analysis width in pixels (height keeps the aspect ratio)
   LINE_ROI_TOP:0.40,              // only the lower part of the image (below this fraction of the height) is searched
@@ -171,15 +171,20 @@ const CFG={
   LINE_MIN_CONTRAST:40,           // ...and at least this much darker than the median floor (also required of the whole line)
   LINE_WIN:20,                    // adaptive threshold: window radius in pixels for the local mean
   LINE_C:18,                      // adaptive threshold: a line pixel must be this much darker than its local mean
-  LINE_MIN_AREA_FRAC:0.006,       // minimum size of the line region as a fraction of the search area
+  LINE_MIN_AREA_FRAC:0.006,       // minimum number of dark pixels as a fraction of the search area
   LINE_MAX_DARK_FRAC:0.35,        // more dark pixels than this fraction = dark floor / big shadow, not a line
+  LINE_RUN_MIN:2,                 // a dark run in one image row must be at least this wide (pixels) to give a centre point
+  LINE_MAX_WIDTH:0.30,            // a dark run (and the median line width) may be at most this fraction of the image width
+  LINE_MIN_WIDTH:1.5,             // median line width in analysis pixels (thinner = noise)
+  HOUGH_THETA_MAX:60,             // Hough: line angles searched, +-this many degrees from vertical
+  HOUGH_THETA_STEP:1,             // Hough: angle resolution in degrees
+  HOUGH_TOL:3.5,                  // Hough: a point belongs to the line if it is within this many pixels sideways
+  LINE_MIN_POINTS:12,             // Hough: minimum number of voting points on the line
   LINE_MIN_ROWS:0.35,             // the line must span at least this fraction of the search-area height
   LINE_NEAR_FRAC:0.75,            // ...and must reach down to this fraction (the line is under / just ahead of the robot)
-  LINE_MIN_COVER:0.75,            // fraction of the spanned rows that must contain line pixels (no gaps)
-  LINE_MAX_WIDTH:0.30,            // median line width as a fraction of the image width (wider = blob / shadow)
-  LINE_MIN_WIDTH:1.5,             // median line width in analysis pixels (thinner = noise)
+  LINE_MIN_COVER:0.75,            // fraction of the spanned rows that must contain line points (no gaps)
   LINE_MIN_ASPECT:4,              // length / median width must be at least this (a line is long and thin)
-  LINE_MAX_RMS:9,                 // max deviation (analysis pixels) of the line centre from a straight fit
+  LINE_MAX_RMS:3,                 // max deviation (analysis pixels) of the voting points from the fitted line
   LINE_MAX_JUMP:0.30,             // max sideways jump (fraction of width) between two consecutive good frames
   LINE_ACQUIRE:3,                 // consecutive good frames needed for LINE DETECTED
   LINE_LOSE:2,                    // consecutive bad frames before LINE LOST
@@ -553,15 +558,16 @@ function calibrate(){
   log("Calibrated: vertical FOV "+v.toFixed(1)+" deg (saved)");
 }
 
-// ---------- PHYSICAL BLACK LINE DETECTION ----------
+// ---------- PHYSICAL BLACK LINE DETECTION (Hough transform) ----------
 // Plain image processing on the live video, independent of YOLO and SegFormer:
 //  grayscale -> 3x3 blur -> adaptive threshold (darker than the local mean AND clearly darker than the floor AND
-//  absolutely dark) -> connected dark regions (contours) -> keep only a long, thin, gap-free, straight-ish region
-//  that reaches the robot -> least-squares fit for centre and direction.
+//  absolutely dark) -> one centre point per dark run in every image row -> HOUGH TRANSFORM (every point votes for all
+//  lines rho = x*cos(theta) + y*sin(theta) through it) -> strongest peak = line candidate -> collect the voting points,
+//  refit by least squares, verify (length, reach, gaps, width, contrast, straightness).
 // If no real black line is visible the result is found:false. Nothing is ever extrapolated or invented.
 function detectLineFrame(){
-  const out={found:false,why:"",pts:[],mask:null,LW:0,rh:0,roiY:0,bottomY:0,cx:null,offset:null,angle:null,med:0};
-  const fail=why=>{out.found=false;out.why=why;out.pts=[];return out;};
+  const out={found:false,why:"",pts:[],seg:null,mask:null,LW:0,rh:0,roiY:0,bottomY:0,cx:null,offset:null,angle:null,med:0,n:0,votes:0};
+  const fail=why=>{out.found=false;out.why=why;out.pts=[];out.seg=null;return out;};
   const LW=CFG.LINE_W,LH=Math.max(8,Math.round(LW*H/W));
   if(lc.width!==LW||lc.height!==LH){lc.width=LW;lc.height=LH;}
   lctx.drawImage(video,0,0,LW,LH);
@@ -588,8 +594,8 @@ function detectLineFrame(){
   // 3. brightness of the floor = median of the ROI
   const hist=new Uint32Array(256);
   for(let i=0;i<n;i++)hist[g[i]]++;
-  let acc=0,med=0;
-  for(let v=0;v<256;v++){acc+=hist[v];if(acc>=n/2){med=v;break;}}
+  let acc0=0,med=0;
+  for(let v=0;v<256;v++){acc0+=hist[v];if(acc0>=n/2){med=v;break;}}
   out.med=med;
   if(med<CFG.LINE_MIN_FLOOR)return fail("image too dark");
   const darkLimit=Math.min(CFG.LINE_ABS_MAX,med*CFG.LINE_REL,med-CFG.LINE_MIN_CONTRAST);
@@ -611,60 +617,89 @@ function detectLineFrame(){
     }
   }
   out.mask=cand;
-  const minArea=Math.max(30,CFG.LINE_MIN_AREA_FRAC*n);
-  if(dark<minArea)return fail("no black pixels");
+  if(dark<Math.max(30,CFG.LINE_MIN_AREA_FRAC*n))return fail("no black pixels");
   if(dark>CFG.LINE_MAX_DARK_FRAC*n)return fail("too much dark area (shadow / dark floor)");
-  // 5. connected dark regions (4-neighbour flood fill) = contours; keep the best line-shaped one
-  const lab=new Uint8Array(n),queue=new Int32Array(n);
-  let bestA=0,best=null,bestPix=null,why="no line-shaped black object";
-  for(let s=0;s<n;s++){
-    if(lab[s]||!cand[s])continue;
-    let head=0,tail=0;queue[tail++]=s;lab[s]=1;
-    while(head<tail){
-      const p=queue[head++],y=(p/LW)|0,x=p-y*LW;
-      if(x>0&&!lab[p-1]&&cand[p-1]){lab[p-1]=1;queue[tail++]=p-1;}
-      if(x<LW-1&&!lab[p+1]&&cand[p+1]){lab[p+1]=1;queue[tail++]=p+1;}
-      if(y>0&&!lab[p-LW]&&cand[p-LW]){lab[p-LW]=1;queue[tail++]=p-LW;}
-      if(y<rh-1&&!lab[p+LW]&&cand[p+LW]){lab[p+LW]=1;queue[tail++]=p+LW;}
+  // 5. centre points: in every row, each horizontal dark run of plausible width gives one point (its centre)
+  const PX=[],PY=[],PS=[],PE=[],PG=[],maxRun=CFG.LINE_MAX_WIDTH*LW;
+  for(let y=0;y<rh;y++){
+    let x=0;
+    while(x<LW){
+      if(!cand[y*LW+x]){x++;continue;}
+      let e=x,sg=0;
+      while(e<LW&&cand[y*LW+e]){sg+=g[y*LW+e];e++;}
+      const w=e-x;
+      if(w>=CFG.LINE_RUN_MIN&&w<=maxRun){PX.push((x+e)/2);PY.push(y+.5);PS.push(x);PE.push(e);PG.push(sg/w);}
+      x=e;
     }
-    const area=tail;if(area<minArea)continue;
-    const rowN=new Uint16Array(rh),rowS=new Float32Array(rh);let minY=rh,maxY=0,sumG=0;
-    for(let k=0;k<area;k++){
-      const p=queue[k],y=(p/LW)|0;
-      rowN[y]++;rowS[y]+=p-y*LW;sumG+=g[p];
-      if(y<minY)minY=y;if(y>maxY)maxY=y;
-    }
-    const span=maxY-minY+1;
-    if(span<CFG.LINE_MIN_ROWS*rh){why="black object too short";continue;}
-    if(maxY<rh*CFG.LINE_NEAR_FRAC){why="black object does not reach the robot";continue;}
-    if(med-sumG/area<CFG.LINE_MIN_CONTRAST){why="black object not dark enough";continue;}
-    const ws=[],pts=[];
-    for(let y=minY;y<=maxY;y++)if(rowN[y]){ws.push(rowN[y]);pts.push([y,rowS[y]/rowN[y]+0.5]);}
-    if(pts.length<CFG.LINE_MIN_COVER*span){why="black object is broken";continue;}
-    ws.sort((a,b)=>a-b);
-    const mw=ws[ws.length>>1];
-    if(mw>CFG.LINE_MAX_WIDTH*LW){why="black object too wide for a line";continue;}
-    if(mw<CFG.LINE_MIN_WIDTH){why="black object too thin (noise)";continue;}
-    if(span/mw<CFG.LINE_MIN_ASPECT){why="black object not elongated";continue;}
-    // 6. line tracking: least-squares fit x = a*y + b through the per-row centres
-    let sy=0,sx=0,syy=0,sxy=0;const m=pts.length;
-    for(const [y,x] of pts){sy+=y;sx+=x;syy+=y*y;sxy+=y*x;}
-    const den=m*syy-sy*sy;if(Math.abs(den)<1e-6)continue;
-    const a=(m*sxy-sy*sx)/den,b=(sx-a*sy)/m;
-    let ss=0;for(const [y,x] of pts){const e=x-(a*y+b);ss+=e*e;}
-    if(Math.sqrt(ss/m)>CFG.LINE_MAX_RMS){why="black object not line-like";continue;}
-    if(area>bestA){bestA=area;best={a,b,pts,maxY};bestPix=queue.slice(0,area);}
   }
-  if(!best)return fail(why);
-  // 7. position and direction of the real line relative to the camera centre
-  const cxB=best.a*best.maxY+best.b;
-  out.found=true;out.why="";
+  const np=PX.length;
+  if(np<CFG.LINE_MIN_POINTS)return fail("too few line points");
+  // 6. Hough transform: every point votes for all lines (theta, rho) through it; theta = normal angle, 0 = vertical line
+  const TH=CFG.HOUGH_THETA_MAX,ST=CFG.HOUGH_THETA_STEP,nT=Math.floor(2*TH/ST)+1;
+  const cs=new Float32Array(nT),sn=new Float32Array(nT);
+  for(let t=0;t<nT;t++){const th=(-TH+t*ST)*Math.PI/180;cs[t]=Math.cos(th);sn[t]=Math.sin(th);}
+  const rOff=Math.ceil((rh+1)*Math.sin(TH*Math.PI/180))+3,nR=LW+2*rOff+3;
+  const acc=new Uint16Array(nT*nR);
+  for(let i=0;i<np;i++){
+    for(let t=0;t<nT;t++){
+      const r=Math.round(PX[i]*cs[t]+PY[i]*sn[t])+rOff;
+      acc[t*nR+r]++;
+    }
+  }
+  let bs=0,bt=0,br=0;                                   // peak = strongest cell (summed with its two rho neighbours)
+  for(let t=0;t<nT;t++){
+    for(let r=1;r<nR-1;r++){
+      const s=acc[t*nR+r-1]+acc[t*nR+r]+acc[t*nR+r+1];
+      if(s>bs){bs=s;bt=t;br=r;}
+    }
+  }
+  out.votes=bs;
+  if(bs<CFG.LINE_MIN_POINTS)return fail("Hough: no straight line");
+  // 7. points on the Hough line, least-squares refit (x = a*y + b), repeated 3 times
+  const th0=(-TH+bt*ST)*Math.PI/180;
+  let a=-Math.sin(th0)/Math.cos(th0),b=(br-rOff)/Math.cos(th0);
+  let inl=[];
+  for(let pass=0;pass<3;pass++){
+    inl=[];
+    for(let i=0;i<np;i++)if(Math.abs(PX[i]-(a*PY[i]+b))<=CFG.HOUGH_TOL)inl.push(i);
+    if(inl.length<CFG.LINE_MIN_POINTS)return fail("Hough: too few points on the line");
+    let sy=0,sx=0,syy=0,sxy=0;const m=inl.length;
+    for(const i of inl){sy+=PY[i];sx+=PX[i];syy+=PY[i]*PY[i];sxy+=PY[i]*PX[i];}
+    const den=m*syy-sy*sy;
+    if(Math.abs(den)<1e-6)return fail("Hough: degenerate line");
+    a=(m*sxy-sy*sx)/den;b=(sx-a*sy)/m;
+  }
+  // 8. verification of the Hough line
+  const rowHit=new Uint8Array(rh),ws=[];
+  let minY=rh,maxY=-1,sumG=0,ss=0;
+  for(const i of inl){
+    const y=PY[i]|0;rowHit[y]=1;
+    if(y<minY)minY=y;if(y>maxY)maxY=y;
+    sumG+=PG[i];ws.push(PE[i]-PS[i]);
+    const e=PX[i]-(a*PY[i]+b);ss+=e*e;
+  }
+  const rms=Math.sqrt(ss/inl.length);
+  let rows=0;for(let y=minY;y<=maxY;y++)rows+=rowHit[y];
+  const span=maxY-minY+1;
+  if(span<CFG.LINE_MIN_ROWS*rh)return fail("line too short");
+  if(maxY<rh*CFG.LINE_NEAR_FRAC)return fail("line does not reach the robot");
+  if(rows<CFG.LINE_MIN_COVER*span)return fail("line is broken");
+  if(med-sumG/inl.length<CFG.LINE_MIN_CONTRAST)return fail("line not dark enough");
+  ws.sort((p,q2)=>p-q2);
+  const mw=ws[ws.length>>1];
+  if(mw<CFG.LINE_MIN_WIDTH)return fail("line too thin (noise)");
+  if(span/mw<CFG.LINE_MIN_ASPECT)return fail("black object not elongated");
+  if(rms>CFG.LINE_MAX_RMS)return fail("not straight enough");
+  // 9. position and direction of the real line relative to the camera centre
+  const yN=maxY+.5,yF=minY+.5,cxB=a*yN+b;
+  out.found=true;out.why="";out.n=inl.length;
   out.cx=cxB/LW;
   out.offset=Math.max(-1,Math.min(1,(cxB-LW/2)/(LW/2)));      // -1 = far left ... 0 = under the camera centre ... +1 = far right
-  out.angle=Math.atan(-best.a)*180/Math.PI;                    // + = line leans to the right further ahead
-  out.bottomY=(best.maxY+y0+.5)/LH*H;
-  out.pts=best.pts.map(([y,x])=>({x:x/LW*W,y:(y+y0+.5)/LH*H}));   // only observed line pixels
-  for(let k=0;k<bestPix.length;k++)cand[bestPix[k]]=2;
+  out.angle=Math.atan(-a)*180/Math.PI;                         // + = line leans to the right further ahead
+  out.bottomY=(yN+y0)/LH*H;
+  out.seg={x1:(a*yF+b)/LW*W,y1:(yF+y0)/LH*H,x2:cxB/LW*W,y2:out.bottomY};   // fitted line, only over the observed span
+  out.pts=inl.map(i=>({x:PX[i]/LW*W,y:(PY[i]+y0)/LH*H}));                  // only real voting points
+  for(const i of inl){const y=PY[i]|0;for(let x=PS[i];x<PE[i];x++)cand[y*LW+x]=2;}
   return out;
 }
 function resetLine(){
@@ -680,7 +715,7 @@ function lineApply(res){
   if(res.found){
     L.frameGood=true;L.good++;L.bad=0;L.cx=res.cx;L.offset=res.offset;L.angle=res.angle;L.why="";
     if(L.state!=="DETECTED"&&L.good>=CFG.LINE_ACQUIRE){
-      L.state="DETECTED";log("LINE DETECTED  offset "+Math.round(res.offset*100)+"%  angle "+res.angle.toFixed(0)+"\u00b0");
+      L.state="DETECTED";log("LINE DETECTED (Hough "+res.n+" pts)  offset "+Math.round(res.offset*100)+"%  angle "+res.angle.toFixed(0)+"\u00b0");
     }
   }else{
     L.frameGood=false;L.good=0;L.bad++;L.why=res.why;
@@ -707,7 +742,7 @@ function lineWord(){
 }
 function lineText(){
   const w=lineWord();
-  if(w==="LINE DETECTED")return w+"  off "+(L.offset>=0?"+":"")+Math.round(L.offset*100)+"%  ang "+L.angle.toFixed(0)+"\u00b0";
+  if(w==="LINE DETECTED")return w+"  off "+(L.offset>=0?"+":"")+Math.round(L.offset*100)+"%  ang "+L.angle.toFixed(0)+"\u00b0"+(L.raw&&L.raw.n?"  ("+L.raw.n+" pts)":"");
   if(w==="LINE UNSTABLE")return w+" ("+(L.why||"stale")+")";
   if(w==="LINE LOST")return w+(L.why?" ("+L.why+")":"");
   return L.good>0?w+" (confirming "+L.good+"/"+CFG.LINE_ACQUIRE+")":w+(L.why?" ("+L.why+")":"");
@@ -729,7 +764,7 @@ function drawLine(res){
   if(res&&res.LW){
     c.save();c.setLineDash([6,6]);c.lineWidth=1;c.strokeStyle="rgba(255,255,255,.35)";
     c.beginPath();c.moveTo(0,res.roiY);c.lineTo(W,res.roiY);c.stroke();c.restore();   // top edge of the line search area
-    if(res.mask){                                                                    // red = dark candidates, green = accepted line
+    if(res.mask){                                                                    // red = dark candidates, green = accepted by the Hough line
       const mw=res.LW,mh=res.rh;
       if(lmc.width!==mw||lmc.height!==mh){lmc.width=mw;lmc.height=mh;}
       const img=lmctx.createImageData(mw,mh),m=res.mask;
@@ -741,13 +776,14 @@ function drawLine(res){
     }
     c.strokeStyle="rgba(255,255,255,.8)";c.lineWidth=2;                              // camera centre reference
     c.beginPath();c.moveTo(W/2,H-26);c.lineTo(W/2,H);c.stroke();
-    if(res.found&&res.pts.length){
-      c.lineWidth=4;c.strokeStyle=L.state==="DETECTED"?"#ffeb3b":"#ff9100";c.beginPath();
-      res.pts.forEach((p,i)=>{if(i)c.lineTo(p.x,p.y);else c.moveTo(p.x,p.y);});c.stroke();
+    if(res.found&&res.seg){
+      const col=L.state==="DETECTED"?"#ffeb3b":"#ff9100";
+      c.lineWidth=4;c.strokeStyle=col;c.beginPath();c.moveTo(res.seg.x1,res.seg.y1);c.lineTo(res.seg.x2,res.seg.y2);c.stroke();   // fitted Hough line
+      c.fillStyle="#ffffff";
+      for(const p of res.pts){c.beginPath();c.arc(p.x,p.y,1.8,0,6.2832);c.fill();}                                              // voting points
       const lx=res.cx*W,ly=res.bottomY;                                              // line centre vs camera centre
       c.lineWidth=2;c.strokeStyle="#ffffff";c.beginPath();c.moveTo(W/2,ly);c.lineTo(lx,ly);c.stroke();
-      c.fillStyle=c.strokeStyle=L.state==="DETECTED"?"#ffeb3b":"#ff9100";
-      c.beginPath();c.arc(lx,ly,6,0,6.2832);c.fill();
+      c.fillStyle=col;c.beginPath();c.arc(lx,ly,6,0,6.2832);c.fill();
     }
   }
   const w=lineWord();
@@ -919,7 +955,7 @@ bind("tR","TEST RIGHT TURN",()=>runTest("RIGHT"));
 $("estop").addEventListener("pointerdown",emergencyStop);
 $("estop").addEventListener("click",emergencyStop);
 loop();
-log("Ready. Serve over HTTPS. Order: START CAMERA (line detection starts at once), CONNECT ESP32, TEST LEFT/RIGHT TURN (a few times), AUTONOMOUS MODE (needs a black line on the floor).");
+log("Ready. Serve over HTTPS. Order: START CAMERA (Hough line detection starts at once), CONNECT ESP32, TEST LEFT/RIGHT TURN (a few times), AUTONOMOUS MODE (needs a black line on the floor).");
 </script>
 <div class="small" style="text-align:center;margin:10px">— end of page —</div>
 </body></html>
