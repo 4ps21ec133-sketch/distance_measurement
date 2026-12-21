@@ -27,7 +27,8 @@ td,th{padding:5px;text-align:center;border-bottom:1px solid #2c3b4a}
 .small{font-size:12px;color:#9fb0c0}
 </style></head>
 <body>
-<h1>AI AUTONOMOUS ROBOT</h1>
+<h1>AI AUTONOMOUS ROBOT (OpenBot ESP32)</h1>
+<div id="env" class="card small" style="white-space:pre-wrap">Checking browser...</div>
 <div class="card btns">
   <button id="estop">EMERGENCY STOP</button>
   <button id="startBtn">START CAMERA</button>
@@ -64,7 +65,7 @@ td,th{padding:5px;text-align:center;border-bottom:1px solid #2c3b4a}
     <tr><td>Middle 3–6 m</td><td id="o1">0</td><td id="f1">--</td><td id="b1">--</td></tr>
     <tr><td>Far 6–10 m</td><td id="o2">0</td><td id="f2">--</td><td id="b2">--</td></tr>
   </table>
-  <p class="small">FORWARD only when a physical black line is reliably detected in the lower camera region (LINE DETECTED) AND the near zone is clear. NO LINE, LINE LOST, an uncertain line, a camera/AI failure or a blocked near zone = STOP. The line detector is plain image processing (grayscale + adaptive threshold + Hough transform) running on its own fast loop, independent of YOLO and SegFormer. A blocked near zone stops the robot, then it checks the left/right near sectors and automatically turns 20-25&deg; (measured with the phone gyroscope) toward a clear side, or stays stopped if both are blocked. Middle and far obstacles are displayed only. The zone trapezoids are obstacle zones, not lane boundaries. Red pixels on the video = dark candidates, green = pixels accepted by the Hough line, yellow = fitted line, white dots = points that voted for it.</p>
+  <p class="small">FORWARD only when a physical black line is reliably detected in the lower camera region (LINE DETECTED) AND the near zone is clear. NO LINE, LINE LOST, an uncertain line, a camera/AI failure or a blocked near zone = STOP. The line detector is plain image processing (grayscale + adaptive threshold + Hough transform) running on its own fast loop, independent of YOLO and SegFormer. A blocked near zone stops the robot, then it checks the left/right near sectors and automatically turns 20-25&deg; (measured with the phone gyroscope) toward a clear side, or stays stopped if both are blocked. Middle and far obstacles are displayed only. The zone trapezoids are obstacle zones, not lane boundaries. Red pixels on the video = dark candidates, green = pixels accepted by the Hough line, yellow = fitted line, white dots = points that voted for it. The ESP32 stops by itself if the heartbeat from this page stops.</p>
 </div>
 <div class="card"><div id="log"></div></div>
 
@@ -143,8 +144,16 @@ self.onmessage=async e=>{
 const $=id=>document.getElementById(id);
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const CFG={
-  SERVICE:"6e400001-b5a3-f393-e0a9-e50e24dcca9e",
-  CHAR:"6e400002-b5a3-f393-e0a9-e50e24dcca9e",
+  // ---- OpenBot BLE protocol: must match the ESP32 firmware ----
+  SERVICE:"61653dc3-4021-4d1e-ba83-8b4eec61d613",
+  CHAR_RX:"06386c14-86ea-4d71-811c-48f97c58f8c9",   // this page -> ESP32 (write)
+  CHAR_TX:"9bf1103b-834c-47cf-b149-c9e4bcf778a7",   // ESP32 -> this page (notifications)
+  ROBOT_NAME_PREFIX:"OpenBot",                       // device name filter (the service UUID is also accepted)
+  BLE_RETRIES:3,                  // GATT connect attempts (Android Chrome often fails the first one)
+  SPEED_FWD:150,                  // motor command for FORWARD, 0-255 (sent as c<left>,<right>)
+  SPEED_TURN:140,                 // motor command for the in-place avoidance turn, 0-255
+  HB_MS:200,                      // heartbeat period: the page sends h<HB_TIMEOUT> this often
+  HB_TIMEOUT:800,                 // the ESP32 stops the motors when no heartbeat arrives within this time (ms)
   YOLO_URL:"https://raw.githubusercontent.com/4ps21ec133-sketch/self_driving/main/yolov8n.onnx",
   SEG_URL:"https://huggingface.co/Xenova/segformer-b0-finetuned-ade-512-512/resolve/main/onnx/model_quantized.onnx",
   ORT:"https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/",
@@ -160,7 +169,7 @@ const CFG={
   CLEAR_FRAMES:2,                 // consecutive clear frames needed before FORWARD
   FORWARD_MS:600,                 // FORWARD is valid only this long after a fresh clear result
   SETTLE_MS:250,                  // wait after a move before taking the next picture
-  MAX_AGE:800, HB:250,
+  MAX_AGE:800, HB:250,            // HB = the current motor command is re-sent this often
   // ---- physical black-line detection (grayscale + adaptive threshold + Hough transform, own fast loop, no AI) ----
   LINE_INTERVAL_MS:70,            // line detector period (only new camera frames are processed)
   LINE_W:240,                     // analysis width in pixels (height keeps the aspect ratio)
@@ -217,7 +226,8 @@ let stream=null,track=null;
 let camOK=false,aiOK=false,starting=false,lastVF=0,lastT=-1;
 let W=640,H=360,G=null,MAP=null,wakeLock=null,tiltEst=null;
 let mode="REMOTE";                 // REMOTE | AUTO | ESTOP | TEST
-let chr=null,bleDev=null,q=[],writing=false,lastCmd=null,lastWrite=0,lastSent="--",lastEstop=0,schedPrev=0;
+let bleErr="",bleErrAt=0;
+let chr=null,txc=null,bleDev=null,bleMsg="",bleBusy=false,q=[],writing=false,lastCmd=null,lastCmdAt=0,lastHbAt=0,lastSent="--",lastEstop=0,schedPrev=0;
 let last=null,clearStreak=0,fps=0,logLines=[];
 const frame=document.createElement("canvas"),fctx=frame.getContext("2d",{willReadFrequently:true});
 const mcv=document.createElement("canvas"),mctx=mcv.getContext("2d");
@@ -288,40 +298,107 @@ function buildMap(mw,mh){
   return{zone,side,tot,st,mw,mh,W,H,bl,bh,xl,xh};
 }
 
-// ---------- BLE ----------
+// ---------- BLE: OpenBot protocol ----------
+// This page -> ESP32 (RX characteristic). Every message ends with \n:
+//   c<left>,<right>   motor command, -255..255 (left = motor 1, right = motor 2)
+//   h<ms>             heartbeat: the ESP32 stops the motors when it is not repeated within <ms>
+//   f                 feature request (the ESP32 answers "fDIY:")
+// ESP32 -> this page: notifications on the TX characteristic, one complete message per notification.
 const OK_CMD=new Set(["CAM","REMOTE","FORWARD","LEFT","RIGHT","STOP"]);   // REVERSE is never sent
-async function connectBLE(){
+function motorMsg(c){
+  const f=CFG.SPEED_FWD,t=CFG.SPEED_TURN;
+  switch(c){
+    case"FORWARD":return"c"+f+","+f+"\n";
+    case"LEFT":return"c"+(-t)+","+t+"\n";      // spin counter-clockwise (left wheel back, right wheel forward)
+    case"RIGHT":return"c"+t+","+(-t)+"\n";     // spin clockwise
+    default:return"c0,0\n";                     // STOP and REMOTE: the phone gives no motor command (the physical RC takes over)
+  }
+}
+function onBleData(e){
   try{
-    if(!window.isSecureContext||!navigator.bluetooth)throw new Error("Web Bluetooth needs HTTPS + Android Chrome");
-    setT("sBle","Searching...","warn");
-    const dev=await navigator.bluetooth.requestDevice({
-      filters:[{namePrefix:"AI_ROBOT"},{services:[CFG.SERVICE]}],optionalServices:[CFG.SERVICE]});
+    const s=new TextDecoder().decode(e.target.value).trim();
+    if(s)log("ESP32: "+s);
+  }catch(err){}
+}
+function onBleDisconnected(){
+  chr=null;txc=null;q=[];mode="REMOTE";navReset();lastCmd=null;bleBusy=false;
+  log("BLE disconnected - the ESP32 stops by itself");
+}
+async function connectBLE(){
+  if(bleBusy)return;
+  bleBusy=true;
+  let dev=null;
+  try{
+    if(!window.isSecureContext||!navigator.bluetooth)throw new Error("Web Bluetooth needs HTTPS + Android Chrome (not file:// and not http://)");
+    if(bleDev&&bleDev.gatt&&bleDev.gatt.connected){try{bleDev.gatt.disconnect();}catch(e){}}
+    bleMsg="Searching...";
+    dev=await navigator.bluetooth.requestDevice({
+      filters:[{services:[CFG.SERVICE]},{namePrefix:CFG.ROBOT_NAME_PREFIX}],optionalServices:[CFG.SERVICE]});
     bleDev=dev;
-    dev.addEventListener("gattserverdisconnected",()=>{chr=null;q=[];mode="REMOTE";navReset();lastCmd=null;log("BLE disconnected - ESP32 stops by itself");});
-    const srv=await dev.gatt.connect();
-    const svc=await srv.getPrimaryService(CFG.SERVICE);
-    chr=await svc.getCharacteristic(CFG.CHAR);
-    mode="REMOTE";navReset();lastCmd=null;q=[];
-    log("BLE connected: "+dev.name);
+    dev.ongattserverdisconnected=onBleDisconnected;
+    log("BLE device chosen: "+(dev.name||dev.id));
+    let svc=null,rx=null,err=null;
+    for(let i=1;i<=CFG.BLE_RETRIES;i++){
+      try{
+        bleMsg="Connecting "+i+"/"+CFG.BLE_RETRIES+"...";
+        const srv=await dev.gatt.connect();
+        svc=await srv.getPrimaryService(CFG.SERVICE);
+        rx=await svc.getCharacteristic(CFG.CHAR_RX);
+        err=null;break;
+      }catch(e){
+        err=e;log("BLE attempt "+i+" failed: "+e.message);
+        try{dev.gatt.disconnect();}catch(x){}
+        await sleep(800);
+      }
+    }
+    if(err){
+      const nm=err.name||"Error";
+      let hint="";
+      if(nm==="NotFoundError")hint=" -> connected, but this device does not expose the OpenBot service: wrong device picked, stale Android Bluetooth cache, or a different sketch is flashed";
+      else if(nm==="NetworkError")hint=" -> the link dropped right after connecting: reset the ESP32, toggle phone Bluetooth off/on, move closer";
+      throw new Error(nm+": "+err.message+hint);
+    }
+    try{
+      txc=await svc.getCharacteristic(CFG.CHAR_TX);
+      await txc.startNotifications();
+      txc.addEventListener("characteristicvaluechanged",onBleData);
+    }catch(e){txc=null;log("Notifications not available: "+e.message);}
+    chr=rx;
+    mode="REMOTE";navReset();lastCmd=null;q=[];lastCmdAt=0;
+    log("BLE connected: "+(dev.name||dev.id));
+    enqueueRaw("f\n");
+    enqueueRaw("h"+CFG.HB_TIMEOUT+"\n");lastHbAt=Date.now();   // first heartbeat right away: the ESP32 ignores everything until it arrives
     enqueue("REMOTE");
-  }catch(e){chr=null;log("BLE failed: "+e.message);}
+  }catch(e){
+    chr=null;txc=null;
+    if(e&&e.name==="NotFoundError")log("BLE: no device chosen. If the robot is not listed, power-cycle the ESP32 and close the OpenBot app / nRF Connect");
+    else log("BLE failed: "+(e&&e.message||e));
+    bleErr=(e&&e.name==="NotFoundError")?"no device chosen / robot not found":String(e&&e.message||e);bleErrAt=Date.now();
+  }
+  finally{bleBusy=false;bleMsg="";}
+}
+function enqueueRaw(m){
+  if(!chr)return;
+  q.push(m);pump();
 }
 function enqueue(c){
   if(!chr)return;
   if(!OK_CMD.has(c)){log("Blocked unsupported command "+c+" -> STOP");c="STOP";}
-  if(c!=="CAM"&&c!=="REMOTE")q=q.filter(x=>x==="CAM"||x==="REMOTE");  // drop any older queued motion command
-  q.push(c);pump();
+  if(c==="CAM")return;                                   // the OpenBot protocol has no camera-mode message
+  q=q.filter(m=>m[0]!=="c");                             // the newest motor command replaces any older queued one
+  q.push(motorMsg(c));pump();
 }
 async function pump(){
   if(writing)return;writing=true;
   try{
     while(q.length&&chr){
-      const c=q.shift();
-      const bytes=new TextEncoder().encode(c);
-      await (chr.writeValueWithResponse?chr.writeValueWithResponse(bytes):chr.writeValue(bytes));
-      lastSent=c;lastWrite=Date.now();
+      const m=q.shift();
+      const bytes=new TextEncoder().encode(m);
+      if(chr.properties&&chr.properties.writeWithoutResponse&&chr.writeValueWithoutResponse)await chr.writeValueWithoutResponse(bytes);
+      else await (chr.writeValueWithResponse?chr.writeValueWithResponse(bytes):chr.writeValue(bytes));
+      if(m[0]!=="h")lastSent=m.trim();
     }
-  }catch(e){log("BLE write failed: "+e.message);chr=null;q=[];mode="REMOTE";navReset();lastCmd=null;}
+  }catch(e){log("BLE write failed: "+e.message);chr=null;txc=null;q=[];mode="REMOTE";navReset();lastCmd=null;}
   finally{writing=false;}
 }
 
@@ -332,7 +409,7 @@ function navReset(){
 }
 function emergencyStop(){
   const now=Date.now();
-  mode="ESTOP";clearStreak=0;resetLine();navReset();q=[];lastCmd="STOP";
+  mode="ESTOP";clearStreak=0;resetLine();navReset();q=[];lastCmd="STOP";lastCmdAt=now;
   enqueue("CAM");enqueue("STOP");
   if(now-lastEstop>500)log("EMERGENCY STOP");
   lastEstop=now;
@@ -341,17 +418,17 @@ function goAuto(){
   if(!chr){log("Connect ESP32 first");return;}
   if(!camOK||!aiOK){log("Start camera and wait for AI first");return;}
   if(!gyroFresh())log("WARNING: no gyro data - the robot can drive and stop but will not turn");
-  mode="AUTO";clearStreak=0;resetLine();navReset();q=[];lastCmd="STOP";
+  mode="AUTO";clearStreak=0;resetLine();navReset();q=[];lastCmd="STOP";lastCmdAt=Date.now();
   enqueue("CAM");enqueue("STOP");log("AUTONOMOUS mode (FORWARD only on a reliably detected physical black line + clear near zone, automatic "+CFG.TURN_DEG+" degree avoidance turns, STOP)");
 }
 function goRemote(){
   mode="REMOTE";clearStreak=0;resetLine();navReset();q=[];lastCmd=null;
-  if(chr)enqueue("REMOTE");log("REMOTE mode (physical remote)");
+  if(chr)enqueue("REMOTE");log("REMOTE mode (phone sends no motor commands; the physical RC controls the robot)");
 }
 function runTest(dir){
   if(!chr){log("Connect ESP32 first");return;}
   if(!gyroFresh()){log("No gyro data from the phone (needs Android Chrome over HTTPS)");return;}
-  navReset();mode="TEST";clearStreak=0;q=[];lastCmd="STOP";
+  navReset();mode="TEST";clearStreak=0;q=[];lastCmd="STOP";lastCmdAt=Date.now();
   enqueue("CAM");enqueue("STOP");
   log("TEST turn "+dir+": the robot will rotate about "+CFG.TURN_DEG+" degrees");
   setTimeout(()=>{if(mode==="TEST"&&nav.s==="DRIVE")startTurn(dir,true);},400);
@@ -453,7 +530,7 @@ function desired(){
   if(nav.s==="DRIVE")return driveCmd();
   return"STOP";                                                  // AVOID / FAULT
 }
-// send on change + heartbeat
+// send on change + repeat, and keep the heartbeat running in every mode
 function schedule(){
   const now=Date.now(),dtm=schedPrev?Math.min(200,now-schedPrev):0;schedPrev=now;
   navTick();
@@ -462,10 +539,16 @@ function schedule(){
     nav.fwdMs+=dtm;
     if(nav.fwdMs>=CFG.EPISODE_FWD_MS){nav.turns=0;nav.rev=0;nav.lastDir=null;nav.fwdMs=0;}
   }
-  if(want&&chr){
-    if(want!==lastCmd||now-lastWrite>=CFG.HB){
-      if(want!==lastCmd)log("CMD "+want+(mode==="AUTO"&&nav.msg?" - "+nav.msg:""));
-      lastCmd=want;lastWrite=now;enqueue(want);
+  if(chr){
+    if(now-lastHbAt>=CFG.HB_MS){                                 // heartbeat: without it the ESP32 stops the motors (and ignores the RC)
+      lastHbAt=now;
+      if(!q.some(m=>m[0]==="h"))enqueueRaw("h"+CFG.HB_TIMEOUT+"\n");
+    }
+    if(want){
+      if(want!==lastCmd||now-lastCmdAt>=CFG.HB){
+        if(want!==lastCmd)log("CMD "+want+(mode==="AUTO"&&nav.msg?" - "+nav.msg:""));
+        lastCmd=want;lastCmdAt=now;enqueue(want);
+      }
     }
   }
 }
@@ -885,7 +968,8 @@ function ui(){
     const age=last?Date.now()-last.t:99999,paused=(mode==="AUTO"||mode==="TEST")&&Date.now()<nav.armAt;
     setT("sAI",paused?"PAUSED (moving/settling)":age>CFG.MAX_AGE?"STALE "+(age/1000).toFixed(1)+"s":"OK "+fps.toFixed(1)+" fps",paused?"warn":age>CFG.MAX_AGE?"bad":"ok");
   }
-  setT("sBle",chr?"Connected":"Disconnected",chr?"ok":"bad");
+  const bleFail=!chr&&!bleMsg&&bleErr&&Date.now()-bleErrAt<30000;
+  setT("sBle",chr?"Connected":(bleMsg||(bleFail?"FAILED: "+bleErr:"Disconnected")),chr?"ok":bleMsg?"warn":"bad");
   setT("sMode",mode==="AUTO"?"AUTONOMOUS":mode==="ESTOP"?"E-STOP":mode==="TEST"?"TURN TEST":"REMOTE",mode==="AUTO"?"ok":mode==="ESTOP"?"bad":"warn");
   setT("sNav",(mode==="AUTO"||mode==="TEST")?nav.s+(nav.s==="TURN"?" "+nav.dir+" "+nav.prog.toFixed(0)+"\u00b0/"+CFG.TURN_DEG+"\u00b0":""):"--",nav.s==="FAULT"?"bad":nav.s==="TURN"?"warn":"ok");
   setT("sGyro",gyroFresh()?"OK "+gyro.rate.toFixed(1)+"\u00b0/s":"NO DATA",gyroFresh()?"ok":"bad");
@@ -954,8 +1038,22 @@ bind("tL","TEST LEFT TURN",()=>runTest("LEFT"));
 bind("tR","TEST RIGHT TURN",()=>runTest("RIGHT"));
 $("estop").addEventListener("pointerdown",emergencyStop);
 $("estop").addEventListener("click",emergencyStop);
+(async function envCheck(){
+  const lines=[];let bad=false;
+  const secure=window.isSecureContext;
+  lines.push((secure?"OK  ":"FAIL")+"  Secure page (HTTPS): "+(secure?"yes":"NO - opened as "+location.protocol+" - Bluetooth and camera are blocked"));
+  if(!secure)bad=true;
+  const hasBT=!!navigator.bluetooth;
+  lines.push((hasBT?"OK  ":"FAIL")+"  Web Bluetooth: "+(hasBT?"supported":"NOT supported - use Chrome on Android (not iPhone, Firefox, or an in-app browser)"));
+  if(!hasBT)bad=true;
+  if(hasBT&&navigator.bluetooth.getAvailability){
+    try{const a=await navigator.bluetooth.getAvailability();lines.push((a?"OK  ":"FAIL")+"  Phone Bluetooth: "+(a?"on":"OFF or unavailable - turn Bluetooth on"));if(!a)bad=true;}catch(e){}
+  }
+  lines.push((navigator.mediaDevices?"OK  ":"FAIL")+"  Camera API: "+(navigator.mediaDevices?"available":"needs HTTPS"));
+  const el=$("env");el.textContent=lines.join("\n");el.style.color=bad?"#ff8a80":"#9fb0c0";
+})();
 loop();
-log("Ready. Serve over HTTPS. Order: START CAMERA (Hough line detection starts at once), CONNECT ESP32, TEST LEFT/RIGHT TURN (a few times), AUTONOMOUS MODE (needs a black line on the floor).");
+log("Ready. Serve over HTTPS. Close the OpenBot app / nRF Connect first (the ESP32 accepts one phone). Order: START CAMERA (Hough line detection starts at once), CONNECT ESP32 (pick 'OpenBot ZK5AD'), TEST LEFT/RIGHT TURN (a few times), AUTONOMOUS MODE (needs a black line on the floor).");
 </script>
 <div class="small" style="text-align:center;margin:10px">— end of page —</div>
 </body></html>
