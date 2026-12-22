@@ -39,8 +39,10 @@
   <button data-cmd="RIGHT">Right</button>
 </div>
 
-<label><input type="checkbox" id="names" checked> Name objects (background AI)</label>
-<div id="ai">Object AI: waiting for camera</div>
+<label><input type="checkbox" id="names"> Name objects with Cosmos (needs your computer)</label>
+<label>Computer address: <input id="url" placeholder="https://xxxx.trycloudflare.com"></label>
+<label>Secret key: <input id="key" type="password"></label>
+<div id="ai">Cosmos off</div>
 <label><input type="checkbox" id="dry"> Test mode (do not move)</label>
 <label>Clear road needed (%): <span id="nv"></span><br><input type="range" id="need" min="20" max="90" step="5" value="50"></label>
 <label>Floor colour tolerance: <span id="tv"></span><br><input type="range" id="tol" min="1.5" max="6" step="0.25" value="3"></label>
@@ -152,90 +154,59 @@ function decide([left, centre, right], need, s, now) {
   return s.turning;
 }
 
-// ---------- OBJECT NAMES (runs in a background worker) ----------
-const WORKER_CODE = `
-import { pipeline, RawImage } from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3";
-let model;
-try {
-  const gpu = !!(await navigator.gpu?.requestAdapter());
-  model = await pipeline("image-segmentation", "Xenova/segformer-b0-finetuned-ade-512-512",
-    gpu ? { device: "webgpu", dtype: "fp32" } : { device: "wasm", dtype: "q8" });
-  postMessage({ ready: gpu ? "GPU" : "CPU" });
-} catch (e) { postMessage({ error: e.message }); }
+// ---------- OBJECT NAMES (Cosmos 3 Edge on your computer) ----------
+const STOP_WORDS = /\b(person|people|man|woman|child|animal|dog|cat|cow|goat|horse|vehicle|car|bus|truck|motorcycle|motorbike|scooter|bicycle|bike|stairs)\b/;
 
-onmessage = async ({ data }) => {
-  try {
-    const t0 = performance.now();
-    const image = new RawImage(data.pixels, data.width, data.height, 4).rgb();
-    const found = await model(image);
-    postMessage({ ms: performance.now() - t0,
-      found: found.map(f => ({ label: f.label, data: f.mask.data, width: f.mask.width, height: f.mask.height })) });
-  } catch (e) { postMessage({ error: e.message }); }
-};`;
-
-// These make the robot STOP. Everything else is left to the floor check.
-const STOP_FOR = ["person", "animal", "car", "bus", "truck", "van", "minibike", "motorbike", "bicycle", "stairs", "stairway"];
-// These are only named on screen
-const SHOW = [...STOP_FOR, "tree", "rock", "stone", "plant", "flower", "palm", "wall", "fence", "water", "chair", "table", "box", "pole"];
-
-// Which named things are in the lower part of the picture, and where
-function summarise(found) {
+// Reply looks like "person:left, rock:centre" or "none"
+function summarise(text) {
+  const clean = text.replace(/<think>[\s\S]*?<\/think>/g, "").toLowerCase();
   const seen = []; let stopFor = null;
-  for (const { label, data, width, height } of found) {
-    const names = label.toLowerCase().split(/[,;]/).map(n => n.trim());
-    const name = names.find(n => SHOW.includes(n));
-    if (!name) continue;
-    const count = [0, 0, 0];
-    for (let y = height * 0.25 | 0; y < height; y++)
-      for (let x = 0; x < width; x++)
-        if (data[y * width + x] > 127) count[x * 3 / width | 0]++;
-    const total = count[0] + count[1] + count[2];
-    if (total < width * height * 0.015) continue;           // ignore tiny patches
-    seen.push(name + " (" + ["left", "centre", "right"][count.indexOf(Math.max(...count))] + ")");
-    if (names.some(n => STOP_FOR.includes(n))) stopFor = name;
+  for (const [, name, side] of clean.matchAll(/([a-z][a-z ]*?)\s*:\s*(left|centre|center|right)/g)) {
+    seen.push(name.trim() + " (" + side + ")");
+    const hit = name.match(STOP_WORDS);
+    if (hit) stopFor = hit[1];
   }
-  return { seen, stopFor };
+  return { seen, stopFor, understood: seen.length > 0 || /\bnone\b/.test(clean) };
 }
 
-let worker = null, aiReady = false, aiBusy = false, aiNext = 0, hazard = null;
+let aiBusy = false, aiNext = 0, hazard = null, aiRun = 0;
 const snap = document.createElement("canvas");
-snap.width = 320; snap.height = 240;
-const snapCtx = snap.getContext("2d", { willReadFrequently: true });
+snap.width = 480; snap.height = 360;
 
 function stopObjects(message) {
-  worker?.terminate();
-  worker = null; aiReady = false; aiBusy = false; hazard = null;
+  aiRun++; hazard = null;                      // ignore any reply still on its way
   $("ai").textContent = message;
   $("objects").textContent = "Objects: -";
 }
 
-function startObjects() {
-  if (worker || !$("names").checked) return;
-  $("ai").textContent = "Object AI: loading (robot can already drive)";
-  worker = new Worker(URL.createObjectURL(new Blob([WORKER_CODE], { type: "text/javascript" })), { type: "module" });
-  worker.onerror = () => stopObjects("Object AI failed to load. Floor check still works.");
-  worker.onmessage = ({ data }) => {
-    if (data.error) return stopObjects("Object AI error: " + data.error);
-    if (data.ready) { aiReady = true; $("ai").textContent = "Object AI ready (" + data.ready + ")"; return; }
-    const result = summarise(data.found);
-    hazard = result.stopFor;                                 // stays until the next result
-    aiBusy = false;
-    aiNext = performance.now() + 100;                        // leave time for the floor check
-    $("ai").textContent = "Object AI: " + Math.round(data.ms) + " ms per picture";
-    $("objects").textContent = "Objects: " + (result.seen.join(", ") || "none");
-  };
-}
-
-// Hand a picture to the worker only when it is free (never waits)
-function askObjects(now) {
-  if (!aiReady || aiBusy || now < aiNext) return;
+// Sends one picture at a time. The camera loop never waits for the answer.
+async function askObjects(now) {
+  const url = $("url").value.trim().replace(/\/+$/, "");
+  if (!$("names").checked || !url || aiBusy || now < aiNext) return;
   aiBusy = true;
-  snapCtx.drawImage(video, 0, 0, snap.width, snap.height);
-  const { data } = snapCtx.getImageData(0, 0, snap.width, snap.height);
-  worker.postMessage({ pixels: data, width: snap.width, height: snap.height }, [data.buffer]);
+  const myRun = aiRun, t0 = performance.now();
+  try {
+    snap.getContext("2d").drawImage(video, 0, 0, snap.width, snap.height);
+    const jpeg = await new Promise(r => snap.toBlob(r, "image/jpeg", 0.7));
+    const response = await fetch(url + "/describe", {
+      method: "POST", body: jpeg, signal: AbortSignal.timeout(15000),
+      headers: { "Content-Type": "image/jpeg", "X-Key": $("key").value } });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error);
+    if (myRun !== aiRun) return;
+    const result = summarise(data.text);
+    hazard = result.stopFor;                   // stays until the next reply
+    $("ai").textContent = "Cosmos: " + ((performance.now() - t0) / 1000).toFixed(1) + " s per picture";
+    $("objects").textContent = "Objects: " + (result.understood ? result.seen.join(", ") || "none" : "unclear reply: " + data.text.slice(0, 80));
+    aiNext = performance.now() + 500;
+  } catch (e) {
+    if (myRun !== aiRun) return;
+    stopObjects("Cosmos not reachable: " + e.message + " (floor check still works)");
+    aiNext = performance.now() + 5000;
+  } finally { aiBusy = false; }
 }
 
-$("names").onchange = () => $("names").checked ? startObjects() : stopObjects("Object AI off");
+$("names").onchange = () => stopObjects($("names").checked ? "Cosmos: waiting for first reply" : "Cosmos off");
 
 // ---------- ONE CAMERA FRAME ----------
 function frame() {
@@ -300,7 +271,6 @@ try {
   await video.play();
   video.requestVideoFrameCallback(frame);
   status("Point at clear floor, then press Learn floor");
-  startObjects();
 } catch (e) { status("Camera: " + e.message); }
 </script>
 </body>
