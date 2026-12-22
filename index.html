@@ -1,1059 +1,307 @@
 <!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>AI Robot Dashboard</title>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Robot</title>
 <style>
-*{box-sizing:border-box}
-body{margin:0;padding:10px;background:#0f1720;color:#e8eef4;font-family:system-ui,Arial,sans-serif}
-h1{font-size:18px;margin:4px 0 10px;text-align:center}
-.card{background:#1b2733;border-radius:10px;padding:10px;margin:8px 0}
-.btns{display:grid;grid-template-columns:1fr 1fr;gap:8px}
-button{padding:14px 8px;border:0;border-radius:8px;background:#1685d5;color:#fff;font-weight:700;font-size:14px;touch-action:manipulation}
-button:active{filter:brightness(1.3)}
-button:disabled{opacity:.45}
-#estop{grid-column:1/3;background:#d32f2f;font-size:18px;padding:18px}
-#remoteBtn,#calBtn,#tL,#tR{background:#586673}
-#calBtn{grid-column:1/3;font-size:13px}
-#tL,#tR{font-size:13px}
-#view{position:relative;width:100%;aspect-ratio:16/9;background:#000;border-radius:8px;overflow:hidden}
-video,canvas{position:absolute;inset:0;width:100%;height:100%}
-.chips{display:grid;grid-template-columns:1fr 1fr;gap:6px;font-size:13px}
-.chip b{display:block;font-size:11px;color:#9fb0c0;font-weight:400}
-.ok{color:#00e676}.warn{color:#ffc107}.bad{color:#ff5252}
-#cmd{font-size:28px;font-weight:800;text-align:center}
-table{width:100%;border-collapse:collapse;font-size:13px}
-td,th{padding:5px;text-align:center;border-bottom:1px solid #2c3b4a}
-#log{font:11px monospace;max-height:170px;overflow:auto;white-space:pre-wrap;color:#b8c7d6}
-.small{font-size:12px;color:#9fb0c0}
-</style></head>
+  body { font-family:sans-serif; background:#111; color:#eee; margin:0; padding:12px; text-align:center; touch-action:manipulation; }
+  canvas { width:100%; max-width:420px; border-radius:8px; }
+  button { font-size:17px; padding:13px 16px; margin:4px; border:0; border-radius:8px; background:#2d6cdf; color:#fff; user-select:none; }
+  button:disabled { opacity:.4; }
+  #stop { background:#c62828; }
+  .zones { display:flex; max-width:420px; margin:8px auto; gap:4px; }
+  .zones div { flex:1; padding:10px 0; background:#444; border-radius:6px; }
+  label { display:block; margin:8px 0; }
+  input[type=range] { width:80%; max-width:320px; }
+  #action { font-size:28px; margin:6px; }
+  .pad button { touch-action:none; }
+</style>
+</head>
 <body>
-<h1>AI AUTONOMOUS ROBOT (OpenBot ESP32)</h1>
-<div id="env" class="card small" style="white-space:pre-wrap">Checking browser...</div>
-<div class="card btns">
-  <button id="estop">EMERGENCY STOP</button>
-  <button id="startBtn">START CAMERA</button>
-  <button id="connectBtn">CONNECT ESP32</button>
-  <button id="autoBtn">AUTONOMOUS MODE</button>
-  <button id="remoteBtn">REMOTE MODE</button>
-  <button id="tL">TEST LEFT TURN</button>
-  <button id="tR">TEST RIGHT TURN</button>
-  <button id="calBtn">CALIBRATE FOV (box on floor, centred, 3 m ahead)</button>
-</div>
-<div class="card"><div id="view"><video id="video" autoplay playsinline muted></video><canvas id="ov"></canvas><canvas id="ov2"></canvas></div></div>
-<div class="card">
-  <div id="cmd">STOP</div>
-  <div id="reason" class="small" style="text-align:center">Idle</div>
-  <div class="chips" style="margin-top:8px">
-    <div class="chip"><b>Camera</b><span id="sCam">Off</span></div>
-    <div class="chip"><b>AI</b><span id="sAI">Not loaded</span></div>
-    <div class="chip"><b>BLE</b><span id="sBle">Disconnected</span></div>
-    <div class="chip"><b>Mode</b><span id="sMode">REMOTE</span></div>
-    <div class="chip"><b>Navigation</b><span id="sNav">--</span></div>
-    <div class="chip"><b>Gyro (heading)</b><span id="sGyro">--</span></div>
-    <div class="chip"><b>Left side near</b><span id="sLs">--</span></div>
-    <div class="chip"><b>Right side near</b><span id="sRs">--</span></div>
-    <div class="chip"><b>Last sent</b><span id="sSent">--</span></div>
-    <div class="chip"><b>Camera tilt</b><span id="sTilt">--</span></div>
-    <div class="chip"><b>Nearest obstacle</b><span id="sObs">--</span></div>
-    <div class="chip"><b>Physical black line (Hough)</b><span id="sLane">--</span></div>
-  </div>
-</div>
-<div class="card">
-  <table>
-    <tr><th>Zone</th><th>Objects</th><th>Free</th><th>State</th></tr>
-    <tr><td>Near 0–3 m</td><td id="o0">0</td><td id="f0">--</td><td id="b0">--</td></tr>
-    <tr><td>Middle 3–6 m</td><td id="o1">0</td><td id="f1">--</td><td id="b1">--</td></tr>
-    <tr><td>Far 6–10 m</td><td id="o2">0</td><td id="f2">--</td><td id="b2">--</td></tr>
-  </table>
-  <p class="small">FORWARD only when a physical black line is reliably detected in the lower camera region (LINE DETECTED) AND the near zone is clear. NO LINE, LINE LOST, an uncertain line, a camera/AI failure or a blocked near zone = STOP. The line detector is plain image processing (grayscale + adaptive threshold + Hough transform) running on its own fast loop, independent of YOLO and SegFormer. A blocked near zone stops the robot, then it checks the left/right near sectors and automatically turns 20-25&deg; (measured with the phone gyroscope) toward a clear side, or stays stopped if both are blocked. Middle and far obstacles are displayed only. The zone trapezoids are obstacle zones, not lane boundaries. Red pixels on the video = dark candidates, green = pixels accepted by the Hough line, yellow = fitted line, white dots = points that voted for it. The ESP32 stops by itself if the heartbeat from this page stops.</p>
-</div>
-<div class="card"><div id="log"></div></div>
+<video id="video" autoplay playsinline muted style="position:absolute;width:1px;height:1px;opacity:0"></video>
+<canvas id="view" width="160" height="120"></canvas>
+<div class="zones"><div id="zl">L</div><div id="zc">C</div><div id="zr">R</div></div>
+<div id="action">STOP</div>
+<div id="objects">Objects: -</div>
+<div id="status">Starting camera...</div>
 
-<!-- AI WORKER (runs YOLO + segmentation off the main thread) -->
-<script id="wk" type="javascript/worker">
-import * as ort from "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.mjs";
-let cfg=null,yoloS=null,segS=null,walk=null,yc=null,yx=null,yIn=null,sc=null,sx=null;
-function iou(a,b){
-  const w=Math.max(0,Math.min(a.x2,b.x2)-Math.max(a.x1,b.x1)),h=Math.max(0,Math.min(a.y2,b.y2)-Math.max(a.y1,b.y1));
-  const i=w*h;return i/((a.x2-a.x1)*(a.y2-a.y1)+(b.x2-b.x1)*(b.y2-b.y1)-i+1e-6);
+<button id="connect">Connect robot</button>
+<button id="learn">Learn floor</button>
+<button id="start" disabled>Start auto</button>
+<button id="stop">STOP</button>
+
+<p>Motor test (press and hold)</p>
+<div class="pad">
+  <button data-cmd="FORWARD">Forward</button><br>
+  <button data-cmd="LEFT">Left</button>
+  <button data-cmd="REVERSE">Reverse</button>
+  <button data-cmd="RIGHT">Right</button>
+</div>
+
+<label><input type="checkbox" id="names" checked> Name objects (background AI)</label>
+<div id="ai">Object AI: waiting for camera</div>
+<label><input type="checkbox" id="dry"> Test mode (do not move)</label>
+<label>Clear road needed (%): <span id="nv"></span><br><input type="range" id="need" min="20" max="90" step="5" value="50"></label>
+<label>Floor colour tolerance: <span id="tv"></span><br><input type="range" id="tol" min="1.5" max="6" step="0.25" value="3"></label>
+
+<script type="module">
+const SERVICE = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+const CHAR    = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
+const W = 160, H = 120;
+
+const $ = id => document.getElementById(id);
+const video = $("video");
+const ctx = $("view").getContext("2d", { willReadFrequently: true });
+
+let characteristic = null, floor = null, pixels = null;
+let running = false, held = null;
+let state = { turning: null, reverseUntil: 0 };
+
+for (const [s, o] of [["need","nv"],["tol","tv"]]) {
+  const show = () => $(o).textContent = $(s).value;
+  $(s).oninput = show; show();
 }
-async function init(m){
-  cfg=m.cfg;walk=new Set(cfg.WALK);
-  ort.env.wasm.wasmPaths=cfg.ORT;ort.env.wasm.numThreads=1;
-  self.postMessage({progress:"Loading YOLO..."});
-  yoloS=await ort.InferenceSession.create(cfg.YOLO_URL,{executionProviders:["wasm"]});
-  self.postMessage({progress:"Loading segmentation..."});
-  segS=await ort.InferenceSession.create(cfg.SEG_URL,{executionProviders:["wasm"]});
+const status = text => $("status").textContent = text;
+const ready = () => $("start").disabled = !(floor && (characteristic || $("dry").checked));
+
+// ---------- BLE ----------
+let queue = Promise.resolve(), pending = 0, lastCmd = "", lastAt = 0;
+function send(cmd) {
+  if (!characteristic) return;
+  pending++; lastCmd = cmd; lastAt = performance.now();
+  const data = new TextEncoder().encode(cmd);
+  queue = queue.then(() => characteristic?.writeValueWithResponse(data))
+               .catch(e => status("Send failed: " + e.message))
+               .finally(() => pending--);
 }
-async function yolo(bmp,W,H){
-  const S=cfg.YOLO_SIZE,sc0=Math.min(S/W,S/H),nw=Math.round(W*sc0),nh=Math.round(H*sc0);
-  const px=Math.floor((S-nw)/2),py=Math.floor((S-nh)/2);
-  if(!yc){yc=new OffscreenCanvas(S,S);yx=yc.getContext("2d",{willReadFrequently:true});yIn=new Float32Array(3*S*S);}
-  yx.fillStyle="rgb(114,114,114)";yx.fillRect(0,0,S,S);yx.drawImage(bmp,px,py,nw,nh);
-  const d=yx.getImageData(0,0,S,S).data,n=S*S;
-  for(let i=0;i<n;i++){yIn[i]=d[4*i]/255;yIn[n+i]=d[4*i+1]/255;yIn[2*n+i]=d[4*i+2]/255;}
-  const out=await yoloS.run({[yoloS.inputNames[0]]:new ort.Tensor("float32",yIn,[1,3,S,S])});
-  const t=out[yoloS.outputNames[0]],dm=t.dims,v=t.data;
-  if(dm.length!==3)throw new Error("Bad YOLO output shape");
-  const tr=dm[1]===84,cnt=tr?dm[2]:dm[1];
-  if(!tr&&dm[2]!==84)throw new Error("Unexpected YOLO output "+dm.join("x"));
-  const val=(a,f)=>tr?v[f*cnt+a]:v[a*84+f];
-  const c=[];
-  for(let i=0;i<cnt;i++){
-    let bs=0,bc=0;
-    for(let k=0;k<80;k++){const s=val(i,k+4);if(s>bs){bs=s;bc=k;}}
-    if(!(bs>=cfg.CONF))continue;
-    const cx=val(i,0),cy=val(i,1),w=val(i,2),h=val(i,3);
-    const x1=Math.max(0,(cx-w/2-px)/sc0),y1=Math.max(0,(cy-h/2-py)/sc0),x2=Math.min(W,(cx+w/2-px)/sc0),y2=Math.min(H,(cy+h/2-py)/sc0);
-    if(x2>x1&&y2>y1)c.push({x1,y1,x2,y2,score:bs,cls:bc});
-  }
-  c.sort((a,b)=>b.score-a.score);
-  const kept=[];
-  for(const d2 of c){if(kept.every(k=>iou(d2,k)<cfg.IOU))kept.push(d2);if(kept.length>=30)break;}
-  return kept;
+// Send at once when the command changes, otherwise repeat every 100 ms
+function keep(cmd) {
+  if (pending === 0 && (cmd !== lastCmd || performance.now() - lastAt >= 100)) send(cmd);
 }
-async function seg(bmp){
-  const SW=cfg.SEG_W,SH=cfg.SEG_H,n=SW*SH;
-  if(!sc){sc=new OffscreenCanvas(SW,SH);sx=sc.getContext("2d",{willReadFrequently:true});}
-  sx.drawImage(bmp,0,0,SW,SH);
-  const p=sx.getImageData(0,0,SW,SH).data,a=new Float32Array(3*n);
-  for(let i=0;i<n;i++){a[i]=(p[4*i]/255-.485)/.229;a[n+i]=(p[4*i+1]/255-.456)/.224;a[2*n+i]=(p[4*i+2]/255-.406)/.225;}
-  const out=await segS.run({[segS.inputNames[0]]:new ort.Tensor("float32",a,[1,3,SH,SW])});
-  const t=out[segS.outputNames[0]],dm=t.dims;
-  if(dm.length!==4||dm[1]!==150)throw new Error("Unexpected segmentation output "+dm.join("x"));
-  const C=dm[1],h=dm[2],w=dm[3],hw=h*w,d=t.data,free=new Uint8Array(hw);
-  for(let i=0;i<hw;i++){let b=-1e30,bi=0;for(let c=0;c<C;c++){const x=d[c*hw+i];if(x>b){b=x;bi=c;}}free[i]=walk.has(bi)?1:0;}
-  return{free,w,h};
-}
-self.onmessage=async e=>{
-  const m=e.data;
-  try{
-    if(m.type==="init"){await init(m);self.postMessage({id:m.id});}
-    else if(m.type==="infer"){
-      const dets=await yolo(m.bitmap,m.W,m.H);
-      const s=await seg(m.bitmap);
-      m.bitmap.close();
-      self.postMessage({id:m.id,dets,free:s.free,w:s.w,h:s.h},[s.free.buffer]);
-    }
-  }catch(err){self.postMessage({id:m.id,error:String(err&&err.message||err)});}
+
+$("connect").onclick = async () => {
+  try {
+    const device = await navigator.bluetooth.requestDevice({ filters: [{ name: "AI_ROBOT" }], optionalServices: [SERVICE] });
+    device.addEventListener("gattserverdisconnected", () => {
+      characteristic = null; halt(); ready(); status("Robot disconnected");
+    });
+    const server = await device.gatt.connect();
+    characteristic = await (await server.getPrimaryService(SERVICE)).getCharacteristic(CHAR);
+    status("Robot connected"); ready();
+  } catch (e) { status("Bluetooth: " + e.message); }
 };
-</script>
 
-<script>
-"use strict";
-const $=id=>document.getElementById(id);
-const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const CFG={
-  // ---- OpenBot BLE protocol: must match the ESP32 firmware ----
-  SERVICE:"61653dc3-4021-4d1e-ba83-8b4eec61d613",
-  CHAR_RX:"06386c14-86ea-4d71-811c-48f97c58f8c9",   // this page -> ESP32 (write)
-  CHAR_TX:"9bf1103b-834c-47cf-b149-c9e4bcf778a7",   // ESP32 -> this page (notifications)
-  ROBOT_NAME_PREFIX:"OpenBot",                       // device name filter (the service UUID is also accepted)
-  BLE_RETRIES:3,                  // GATT connect attempts (Android Chrome often fails the first one)
-  SPEED_FWD:150,                  // motor command for FORWARD, 0-255 (sent as c<left>,<right>)
-  SPEED_TURN:140,                 // motor command for the in-place avoidance turn, 0-255
-  HB_MS:200,                      // heartbeat period: the page sends h<HB_TIMEOUT> this often
-  HB_TIMEOUT:800,                 // the ESP32 stops the motors when no heartbeat arrives within this time (ms)
-  YOLO_URL:"https://raw.githubusercontent.com/4ps21ec133-sketch/self_driving/main/yolov8n.onnx",
-  SEG_URL:"https://huggingface.co/Xenova/segformer-b0-finetuned-ade-512-512/resolve/main/onnx/model_quantized.onnx",
-  ORT:"https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/",
-  YOLO_SIZE:640, SEG_W:384, SEG_H:224, CONF:0.25, IOU:0.45,
-  CAM_H:0.50, TILT_DEG:15, VFOV_DEG:45, CORRIDOR:1.29,
-  AUTO_TILT:true,                 // read camera tilt from the phone's motion sensor
-  DETECT_W:1.70,                  // wider "must be clear" strip than the drawn 1.29 m corridor (obstacle zone only)
-  Z1:3, Z2:6, Z3:10,
-  STOP_MARGIN:1.0,
-  STOP_MIDDLE:false,              // false = middle-zone obstacles are shown but do NOT stop the robot
-  STOP_FAR:false,                 // false = far-zone obstacles are shown but do NOT stop the robot
-  FREE_MIN_Z:[0.60,0.75,0.80],    // min walkable fraction per zone, else "unknown obstacle" (obstacle check only, never lane detection)
-  CLEAR_FRAMES:2,                 // consecutive clear frames needed before FORWARD
-  FORWARD_MS:600,                 // FORWARD is valid only this long after a fresh clear result
-  SETTLE_MS:250,                  // wait after a move before taking the next picture
-  MAX_AGE:800, HB:250,            // HB = the current motor command is re-sent this often
-  // ---- physical black-line detection (grayscale + adaptive threshold + Hough transform, own fast loop, no AI) ----
-  LINE_INTERVAL_MS:70,            // line detector period (only new camera frames are processed)
-  LINE_W:240,                     // analysis width in pixels (height keeps the aspect ratio)
-  LINE_ROI_TOP:0.40,              // only the lower part of the image (below this fraction of the height) is searched
-  LINE_MIN_FLOOR:50,              // median floor brightness (0-255) must be at least this, else the image is too dark to judge
-  LINE_ABS_MAX:100,               // a line pixel must be darker than this (0-255)
-  LINE_REL:0.50,                  // ...and darker than this fraction of the median floor brightness
-  LINE_MIN_CONTRAST:40,           // ...and at least this much darker than the median floor (also required of the whole line)
-  LINE_WIN:20,                    // adaptive threshold: window radius in pixels for the local mean
-  LINE_C:18,                      // adaptive threshold: a line pixel must be this much darker than its local mean
-  LINE_MIN_AREA_FRAC:0.006,       // minimum number of dark pixels as a fraction of the search area
-  LINE_MAX_DARK_FRAC:0.35,        // more dark pixels than this fraction = dark floor / big shadow, not a line
-  LINE_RUN_MIN:2,                 // a dark run in one image row must be at least this wide (pixels) to give a centre point
-  LINE_MAX_WIDTH:0.30,            // a dark run (and the median line width) may be at most this fraction of the image width
-  LINE_MIN_WIDTH:1.5,             // median line width in analysis pixels (thinner = noise)
-  HOUGH_THETA_MAX:60,             // Hough: line angles searched, +-this many degrees from vertical
-  HOUGH_THETA_STEP:1,             // Hough: angle resolution in degrees
-  HOUGH_TOL:3.5,                  // Hough: a point belongs to the line if it is within this many pixels sideways
-  LINE_MIN_POINTS:12,             // Hough: minimum number of voting points on the line
-  LINE_MIN_ROWS:0.35,             // the line must span at least this fraction of the search-area height
-  LINE_NEAR_FRAC:0.75,            // ...and must reach down to this fraction (the line is under / just ahead of the robot)
-  LINE_MIN_COVER:0.75,            // fraction of the spanned rows that must contain line points (no gaps)
-  LINE_MIN_ASPECT:4,              // length / median width must be at least this (a line is long and thin)
-  LINE_MAX_RMS:3,                 // max deviation (analysis pixels) of the voting points from the fitted line
-  LINE_MAX_JUMP:0.30,             // max sideways jump (fraction of width) between two consecutive good frames
-  LINE_ACQUIRE:3,                 // consecutive good frames needed for LINE DETECTED
-  LINE_LOSE:2,                    // consecutive bad frames before LINE LOST
-  LINE_LOST_HOLD_MS:3000,         // LINE LOST turns into NO LINE after this time
-  LINE_MAX_AGE:400,               // a line result older than this never allows FORWARD
-  // ---- automatic obstacle-avoidance turn ----
-  TURN_DEG:22.5,                  // each avoidance turn (middle of 20-25 degrees)
-  TURN_TOL:2.5,                   // finished turn outside 20-25 gives a warning in the log
-  TURN_MAX_MS:3500,               // abort a turn that takes longer
-  COAST0:3,                       // initial guess of extra rotation after STOP (learned automatically)
-  GYRO_SIGN:1,                    // set -1 if a physical LEFT turn gives negative yaw
-  GYRO_SCALE:1,                   // = real angle / logged angle (fix after a physical test)
-  SIDE_DEG_LO:20,                 // side sector starts this far off the heading...
-  SIDE_DEG_HI:35,                 // ...and ends here, or at the edge of the camera view if narrower
-  SIDE_FREE_MIN:0.55,             // min walkable fraction in the side near sector
-  SIDE_MIN_PIX:800,               // fewer visible pixels than this = "NO VIEW" = treated as blocked
-  CONFIRM_FRAMES:1,               // blocked frames in a row before any turn
-  SIDE_CONFIRM:1,                 // clear frames in a row for the chosen side
-  MAX_TURNS:6, MAX_REVERSALS:1,   // per avoidance episode (anti-oscillation)
-  EPISODE_FWD_MS:3000             // this much FORWARD driving resets the episode counters
-};
-try{const v=parseFloat(localStorage.getItem("vfov"));if(v>=25&&v<=80)CFG.VFOV_DEG=v;}catch(e){}
-// ADE20K ids treated as drivable: floor, road, grass, sidewalk, earth, rug, field, sand, path, runway, dirt track
-const WALK=[3,6,9,11,13,28,29,46,52,54,91];
-const COCO=["person","bicycle","car","motorcycle","airplane","bus","train","truck","boat","traffic light","fire hydrant","stop sign","parking meter","bench","bird","cat","dog","horse","sheep","cow","elephant","bear","zebra","giraffe","backpack","umbrella","handbag","tie","suitcase","frisbee","skis","snowboard","sports ball","kite","baseball bat","baseball glove","skateboard","surfboard","tennis racket","bottle","wine glass","cup","fork","knife","spoon","bowl","banana","apple","sandwich","orange","broccoli","carrot","hot dog","pizza","donut","cake","chair","couch","potted plant","bed","dining table","toilet","tv","laptop","mouse","remote","keyboard","cell phone","microwave","oven","toaster","sink","refrigerator","book","clock","vase","scissors","teddy bear","hair drier","toothbrush"];
-
-// ---------- state ----------
-let worker=null,rpc=new Map(),rid=0;
-let stream=null,track=null;
-let camOK=false,aiOK=false,starting=false,lastVF=0,lastT=-1;
-let W=640,H=360,G=null,MAP=null,wakeLock=null,tiltEst=null;
-let mode="REMOTE";                 // REMOTE | AUTO | ESTOP | TEST
-let bleErr="",bleErrAt=0;
-let chr=null,txc=null,bleDev=null,bleMsg="",bleBusy=false,q=[],writing=false,lastCmd=null,lastCmdAt=0,lastHbAt=0,lastSent="--",lastEstop=0,schedPrev=0;
-let last=null,clearStreak=0,fps=0,logLines=[];
-const frame=document.createElement("canvas"),fctx=frame.getContext("2d",{willReadFrequently:true});
-const mcv=document.createElement("canvas"),mctx=mcv.getContext("2d");
-const lc=document.createElement("canvas"),lctx=lc.getContext("2d",{willReadFrequently:true});    // small copy of the video for line detection
-const lmc=document.createElement("canvas"),lmctx=lmc.getContext("2d");                            // line debug mask
-const ov=$("ov"),ctx=ov.getContext("2d"),ov2=$("ov2"),ctx2=ov2.getContext("2d"),video=$("video");
-const NOV={obs:false,ratio:null,obj:0,clear:false},NOSIDE={L:NOV,R:NOV};
-
-// physical black line tracker (fed by its own fast loop, never by YOLO / SegFormer)
-const L={state:"NO LINE",good:0,bad:0,frameGood:false,t:0,lostAt:0,seenVF:0,cx:null,offset:null,angle:null,why:"not started",raw:null};
-
-// heading from the phone gyroscope (rigidly mounted on the robot)
-const gyro={rate:0,yaw:0,integ:false,ok:false,last:0,t:0};
-// navigation state machine
-const nav={s:"DRIVE",cmd:"STOP",armAt:0,blkN:0,lN:0,rN:0,turns:0,rev:0,lastDir:null,fwdMs:0,
-  dir:null,tStart:0,prog:0,stopAt:0,progAtStop:0,quietSince:0,test:false,msg:"",coast:CFG.COAST0};
-try{const c=parseFloat(localStorage.getItem("coast"));if(c>=0&&c<=20)nav.coast=c;}catch(e){}
-
-function log(m){const t=new Date().toLocaleTimeString();logLines.push(t+" "+m);if(logLines.length>50)logLines.shift();$("log").textContent=logLines.join("\n");$("log").scrollTop=1e6;}
-function setT(id,txt,cls){const e=$(id);if(e.textContent!==txt)e.textContent=txt;e.className=cls||"";}
-window.addEventListener("error",e=>log("JS ERROR: "+e.message));
-window.addEventListener("unhandledrejection",e=>log("ERROR: "+(e.reason&&e.reason.message||e.reason)));
-log("Script loaded");
-
-// phone motion sensors: camera tilt + yaw rate about the vertical axis
-window.addEventListener("devicemotion",e=>{
-  const a=e.accelerationIncludingGravity,r=e.rotationRate;
-  if(!a||a.x==null||a.y==null||a.z==null)return;
-  const n=Math.hypot(a.x,a.y,a.z);if(!(n>5))return;
-  const t=Math.asin(Math.max(-1,Math.min(1,a.z/n)))*180/Math.PI;
-  tiltEst=tiltEst===null?t:tiltEst*0.9+t*0.1;
-  if(r&&r.alpha!=null&&r.beta!=null&&r.gamma!=null){
-    const now=performance.now(),dt=gyro.t?Math.min(0.05,(now-gyro.t)/1000):0;gyro.t=now;
-    const w=(r.beta*a.x+r.gamma*a.y+r.alpha*a.z)/n*CFG.GYRO_SCALE;   // deg/s about vertical, + = counter-clockwise from above = LEFT
-    gyro.rate=w;gyro.ok=true;gyro.last=Date.now();
-    if(gyro.integ)gyro.yaw+=w*dt;
-    if((mode==="AUTO"||mode==="TEST")&&(nav.s==="TURN"||nav.s==="SETTLE"))schedule();
-  }
-});
-function gyroFresh(){return gyro.ok&&Date.now()-gyro.last<500;}
-function sensorTiltOK(){return CFG.AUTO_TILT&&tiltEst!==null&&tiltEst>=-10&&tiltEst<=70;}
-function applyTilt(){
-  if(!G||!sensorTiltOK())return;
-  const t=tiltEst*Math.PI/180;
-  if(Math.abs(t-G.tilt)>0.0087){G.tilt=t;MAP=null;}
+// ---------- FLOOR COLOUR ----------
+// Brightness + two colour values for the pixel at index i
+function ycc(p, i) {
+  const r = p[i], g = p[i + 1], b = p[i + 2];
+  return [0.299*r + 0.587*g + 0.114*b, -0.169*r - 0.331*g + 0.5*b, 0.5*r - 0.419*g - 0.081*b];
 }
 
-// ---------- geometry (flat-ground pinhole model, used for obstacle distance / zones only) ----------
-function geo(w,h){return{w,h,fy:(h/2)/Math.tan(CFG.VFOV_DEG*Math.PI/360),tilt:CFG.TILT_DEG*Math.PI/180};}
-function distAtRow(y){const a=G.tilt+Math.atan((y-G.h/2)/G.fy);return a>0.01?CFG.CAM_H/Math.tan(a):Infinity;}
-function rowAtDist(d){const y=G.h/2+G.fy*Math.tan(Math.atan(CFG.CAM_H/d)-G.tilt);return Math.max(0,Math.min(G.h,y));}
-function halfW(d){return G.fy*(CFG.CORRIDOR/2)/d;}
-function halfWD(d){return G.fy*(CFG.DETECT_W/2)/d;}
-function zoneOf(d){return d<CFG.Z1?0:d<CFG.Z2?1:d<CFG.Z3?2:-1;}
-function buildMap(mw,mh){
-  const zone=new Int8Array(mw*mh).fill(-1),side=new Int8Array(mw*mh),tot=[0,0,0],st=[0,0];
-  const rad=Math.PI/180,half=Math.atan((W/2)/G.fy)/rad,bl=CFG.SIDE_DEG_LO,bh=Math.min(CFG.SIDE_DEG_HI,half-1);
-  const xl=G.fy*Math.tan(bl*rad),xh=G.fy*Math.tan(Math.max(bl,bh)*rad),sideOK=bh>bl+3;
-  for(let y=0;y<mh;y++){
-    const py=(y+.5)/mh*H,d=distAtRow(py),z=zoneOf(d);if(z<0)continue;
-    const hw=halfWD(d);
-    for(let x=0;x<mw;x++){
-      const px=(x+.5)/mw*W,dx=Math.abs(px-W/2);
-      if(dx<=hw){zone[y*mw+x]=z;tot[z]++;}
-      if(z===0&&sideOK&&dx>=xl&&dx<=xh){const k=px<W/2?0:1;side[y*mw+x]=k+1;st[k]++;}
+// Learn from the bottom middle of the picture (must be clear floor)
+function learnFloor(p) {
+  const sum = [0,0,0], sq = [0,0,0]; let n = 0;
+  for (let y = H*0.75|0; y < H; y++)
+    for (let x = W*0.25|0; x < W*0.75; x++) {
+      ycc(p, (y*W + x)*4).forEach((v, k) => { sum[k] += v; sq[k] += v*v; });
+      n++;
     }
-  }
-  return{zone,side,tot,st,mw,mh,W,H,bl,bh,xl,xh};
+  const mean = sum.map(v => v/n);
+  // minimum spread so a very plain floor is not judged too strictly
+  const dev = sq.map((v, k) => Math.max(Math.sqrt(Math.max(0, v/n - mean[k]**2)), [14,5,5][k]));
+  return { mean, dev };
 }
 
-// ---------- BLE: OpenBot protocol ----------
-// This page -> ESP32 (RX characteristic). Every message ends with \n:
-//   c<left>,<right>   motor command, -255..255 (left = motor 1, right = motor 2)
-//   h<ms>             heartbeat: the ESP32 stops the motors when it is not repeated within <ms>
-//   f                 feature request (the ESP32 answers "fDIY:")
-// ESP32 -> this page: notifications on the TX characteristic, one complete message per notification.
-const OK_CMD=new Set(["CAM","REMOTE","FORWARD","LEFT","RIGHT","STOP"]);   // REVERSE is never sent
-function motorMsg(c){
-  const f=CFG.SPEED_FWD,t=CFG.SPEED_TURN;
-  switch(c){
-    case"FORWARD":return"c"+f+","+f+"\n";
-    case"LEFT":return"c"+(-t)+","+t+"\n";      // spin counter-clockwise (left wheel back, right wheel forward)
-    case"RIGHT":return"c"+t+","+(-t)+"\n";     // spin clockwise
-    default:return"c0,0\n";                     // STOP and REMOTE: the phone gives no motor command (the physical RC takes over)
-  }
-}
-function onBleData(e){
-  try{
-    const s=new TextDecoder().decode(e.target.value).trim();
-    if(s)log("ESP32: "+s);
-  }catch(err){}
-}
-function onBleDisconnected(){
-  chr=null;txc=null;q=[];mode="REMOTE";navReset();lastCmd=null;bleBusy=false;
-  log("BLE disconnected - the ESP32 stops by itself");
-}
-async function connectBLE(){
-  if(bleBusy)return;
-  bleBusy=true;
-  let dev=null;
-  try{
-    if(!window.isSecureContext||!navigator.bluetooth)throw new Error("Web Bluetooth needs HTTPS + Android Chrome (not file:// and not http://)");
-    if(bleDev&&bleDev.gatt&&bleDev.gatt.connected){try{bleDev.gatt.disconnect();}catch(e){}}
-    bleMsg="Searching...";
-    dev=await navigator.bluetooth.requestDevice({
-      filters:[{services:[CFG.SERVICE]},{namePrefix:CFG.ROBOT_NAME_PREFIX}],optionalServices:[CFG.SERVICE]});
-    bleDev=dev;
-    dev.ongattserverdisconnected=onBleDisconnected;
-    log("BLE device chosen: "+(dev.name||dev.id));
-    let svc=null,rx=null,err=null;
-    for(let i=1;i<=CFG.BLE_RETRIES;i++){
-      try{
-        bleMsg="Connecting "+i+"/"+CFG.BLE_RETRIES+"...";
-        const srv=await dev.gatt.connect();
-        svc=await srv.getPrimaryService(CFG.SERVICE);
-        rx=await svc.getCharacteristic(CFG.CHAR_RX);
-        err=null;break;
-      }catch(e){
-        err=e;log("BLE attempt "+i+" failed: "+e.message);
-        try{dev.gatt.disconnect();}catch(x){}
-        await sleep(800);
-      }
-    }
-    if(err){
-      const nm=err.name||"Error";
-      let hint="";
-      if(nm==="NotFoundError")hint=" -> connected, but this device does not expose the OpenBot service: wrong device picked, stale Android Bluetooth cache, or a different sketch is flashed";
-      else if(nm==="NetworkError")hint=" -> the link dropped right after connecting: reset the ESP32, toggle phone Bluetooth off/on, move closer";
-      throw new Error(nm+": "+err.message+hint);
-    }
-    try{
-      txc=await svc.getCharacteristic(CFG.CHAR_TX);
-      await txc.startNotifications();
-      txc.addEventListener("characteristicvaluechanged",onBleData);
-    }catch(e){txc=null;log("Notifications not available: "+e.message);}
-    chr=rx;
-    mode="REMOTE";navReset();lastCmd=null;q=[];lastCmdAt=0;
-    log("BLE connected: "+(dev.name||dev.id));
-    enqueueRaw("f\n");
-    enqueueRaw("h"+CFG.HB_TIMEOUT+"\n");lastHbAt=Date.now();   // first heartbeat right away: the ESP32 ignores everything until it arrives
-    enqueue("REMOTE");
-  }catch(e){
-    chr=null;txc=null;
-    if(e&&e.name==="NotFoundError")log("BLE: no device chosen. If the robot is not listed, power-cycle the ESP32 and close the OpenBot app / nRF Connect");
-    else log("BLE failed: "+(e&&e.message||e));
-    bleErr=(e&&e.name==="NotFoundError")?"no device chosen / robot not found":String(e&&e.message||e);bleErrAt=Date.now();
-  }
-  finally{bleBusy=false;bleMsg="";}
-}
-function enqueueRaw(m){
-  if(!chr)return;
-  q.push(m);pump();
-}
-function enqueue(c){
-  if(!chr)return;
-  if(!OK_CMD.has(c)){log("Blocked unsupported command "+c+" -> STOP");c="STOP";}
-  if(c==="CAM")return;                                   // the OpenBot protocol has no camera-mode message
-  q=q.filter(m=>m[0]!=="c");                             // the newest motor command replaces any older queued one
-  q.push(motorMsg(c));pump();
-}
-async function pump(){
-  if(writing)return;writing=true;
-  try{
-    while(q.length&&chr){
-      const m=q.shift();
-      const bytes=new TextEncoder().encode(m);
-      if(chr.properties&&chr.properties.writeWithoutResponse&&chr.writeValueWithoutResponse)await chr.writeValueWithoutResponse(bytes);
-      else await (chr.writeValueWithResponse?chr.writeValueWithResponse(bytes):chr.writeValue(bytes));
-      if(m[0]!=="h")lastSent=m.trim();
-    }
-  }catch(e){log("BLE write failed: "+e.message);chr=null;txc=null;q=[];mode="REMOTE";navReset();lastCmd=null;}
-  finally{writing=false;}
+function isFloor(p, i, f, tol) {
+  const r = p[i], g = p[i + 1], b = p[i + 2];
+  const y = 0.299*r + 0.587*g + 0.114*b;
+  const cb = -0.169*r - 0.331*g + 0.5*b;
+  const cr = 0.5*r - 0.419*g - 0.081*b;
+  return Math.abs(y - f.mean[0])  < f.dev[0]*tol*1.5 &&   // allow for shadows
+         Math.abs(cb - f.mean[1]) < f.dev[1]*tol &&
+         Math.abs(cr - f.mean[2]) < f.dev[2]*tol;
 }
 
-// ---------- modes ----------
-function navReset(){
-  Object.assign(nav,{s:"DRIVE",cmd:"STOP",armAt:0,blkN:0,lN:0,rN:0,turns:0,rev:0,lastDir:null,fwdMs:0,dir:null,test:false,msg:"",quietSince:0});
-  gyro.integ=false;
-}
-function emergencyStop(){
-  const now=Date.now();
-  mode="ESTOP";clearStreak=0;resetLine();navReset();q=[];lastCmd="STOP";lastCmdAt=now;
-  enqueue("CAM");enqueue("STOP");
-  if(now-lastEstop>500)log("EMERGENCY STOP");
-  lastEstop=now;
-}
-function goAuto(){
-  if(!chr){log("Connect ESP32 first");return;}
-  if(!camOK||!aiOK){log("Start camera and wait for AI first");return;}
-  if(!gyroFresh())log("WARNING: no gyro data - the robot can drive and stop but will not turn");
-  mode="AUTO";clearStreak=0;resetLine();navReset();q=[];lastCmd="STOP";lastCmdAt=Date.now();
-  enqueue("CAM");enqueue("STOP");log("AUTONOMOUS mode (FORWARD only on a reliably detected physical black line + clear near zone, automatic "+CFG.TURN_DEG+" degree avoidance turns, STOP)");
-}
-function goRemote(){
-  mode="REMOTE";clearStreak=0;resetLine();navReset();q=[];lastCmd=null;
-  if(chr)enqueue("REMOTE");log("REMOTE mode (phone sends no motor commands; the physical RC controls the robot)");
-}
-function runTest(dir){
-  if(!chr){log("Connect ESP32 first");return;}
-  if(!gyroFresh()){log("No gyro data from the phone (needs Android Chrome over HTTPS)");return;}
-  navReset();mode="TEST";clearStreak=0;q=[];lastCmd="STOP";lastCmdAt=Date.now();
-  enqueue("CAM");enqueue("STOP");
-  log("TEST turn "+dir+": the robot will rotate about "+CFG.TURN_DEG+" degrees");
-  setTimeout(()=>{if(mode==="TEST"&&nav.s==="DRIVE")startTurn(dir,true);},400);
-}
-
-// ---------- turning with gyro feedback ----------
-function progress(){return(nav.dir==="LEFT"?1:-1)*CFG.GYRO_SIGN*gyro.yaw;}   // degrees turned in the commanded direction
-function startTurn(dir,test){
-  nav.s="TURN";nav.dir=dir;nav.test=!!test;nav.tStart=Date.now();nav.prog=0;nav.cmd=dir;
-  nav.armAt=Infinity;nav.blkN=0;nav.lN=0;nav.rN=0;nav.quietSince=0;clearStreak=0;resetLine();
-  gyro.yaw=0;gyro.integ=true;
-  if(!test){nav.turns++;nav.lastDir=dir;}
-  nav.msg="Turning "+dir;
-  log("TURN "+dir+" "+CFG.TURN_DEG+" deg (STOP at "+(CFG.TURN_DEG-nav.coast).toFixed(1)+", coast "+nav.coast.toFixed(1)+")");
-}
-function abortTurn(msg){
-  gyro.integ=false;nav.cmd="STOP";nav.armAt=0;
-  log("TURN ABORTED: "+msg);nav.msg="FAULT: "+msg;
-  if(nav.test){goRemote();}else nav.s="FAULT";
-}
-function turnTick(now){
-  const p=progress(),el=now-nav.tStart;nav.prog=p;
-  if(!gyroFresh()){abortTurn("gyro data lost");return;}
-  if(!nav.test&&!cameraHealthy()){abortTurn("camera stopped");return;}
-  if(el>CFG.TURN_MAX_MS){abortTurn("turn timeout");return;}
-  if(el>400&&p<-8){abortTurn("rotating the wrong way (check GYRO_SIGN or the LEFT/RIGHT motor mapping)");return;}
-  if(el>700&&Math.abs(p)<3){abortTurn("no rotation detected");return;}
-  if(p>=CFG.TURN_DEG-nav.coast){
-    nav.progAtStop=p;nav.stopAt=now;nav.s="SETTLE";nav.cmd="STOP";nav.quietSince=0;
-  }else nav.cmd=nav.dir;
-}
-function settleTick(now){
-  nav.cmd="STOP";
-  if(Math.abs(gyro.rate)<3){if(!nav.quietSince)nav.quietSince=now;}else nav.quietSince=0;
-  const quiet=nav.quietSince&&now-nav.quietSince>=200,since=now-nav.stopAt;
-  if(!((since>=CFG.SETTLE_MS&&quiet)||since>2000))return;
-  const fin=progress();gyro.integ=false;
-  const extra=Math.max(0,Math.min(20,fin-nav.progAtStop));
-  nav.coast=Math.max(0,Math.min(20,0.5*nav.coast+0.5*extra));
-  try{localStorage.setItem("coast",String(nav.coast));}catch(e){}
-  log("Turn "+nav.dir+" finished: "+fin.toFixed(1)+" deg (target "+CFG.TURN_DEG+"), learned coast "+nav.coast.toFixed(1));
-  if(Math.abs(fin-CFG.TURN_DEG)>CFG.TURN_TOL)log("WARNING: turn error "+(fin-CFG.TURN_DEG).toFixed(1)+" deg (outside 20-25) - repeat the test turns so the coast value is learned");
-  if(nav.test){goRemote();return;}
-  nav.s="DRIVE";nav.armAt=now+CFG.SETTLE_MS;nav.msg="Turn done - checking new forward path";
-}
-function navTick(){
-  if(nav.s==="TURN")turnTick(Date.now());
-  else if(nav.s==="SETTLE")settleTick(Date.now());
-}
-
-// ---------- decision: called once for every new frame (all AI frames are taken with the robot stationary) ----------
-function navOnFrame(r){
-  if(mode!=="AUTO"||nav.s==="TURN"||nav.s==="SETTLE"||nav.s==="FAULT")return;
-  if(!r.valid){nav.blkN=0;nav.lN=0;nav.rN=0;nav.msg="No valid detection - STOP";return;}
-  if(r.obstacleClear){
-    // near zone is clear: movement now depends only on the physical black line
-    nav.blkN=0;nav.lN=0;nav.rN=0;
-    if(nav.s!=="DRIVE"){nav.s="DRIVE";log("Forward near zone clear again");}
-    if(lineOK()){
-      nav.msg="Black line detected, near zone clear";
-      if(clearStreak>=CFG.CLEAR_FRAMES)nav.armAt=r.t+CFG.FORWARD_MS+CFG.SETTLE_MS;   // next picture only after the move
-    }else nav.msg=lineWord()+" - STOP";
-    return;
-  }
-  // forward near zone blocked: stay stopped, confirm, then check the sides
-  if(nav.s==="DRIVE"){nav.s="AVOID";log("Obstacle in near zone - STOP, checking sides");}
-  nav.blkN++;
-  nav.lN=r.side.L.clear?nav.lN+1:0;
-  nav.rN=r.side.R.clear?nav.rN+1:0;
-  log("SIDE CHECK L:"+sideTxt(r.side.L)+" | R:"+sideTxt(r.side.R)+" | near free "+(r.ratio[0]===null?"--":Math.round(r.ratio[0]*100)+"%")+" | blocked frames "+nav.blkN);
-  if(nav.blkN<CFG.CONFIRM_FRAMES){nav.msg="Obstacle ahead - confirming ("+nav.blkN+"/"+CFG.CONFIRM_FRAMES+")";return;}
-  let dir=null;
-  if(nav.lN>=CFG.SIDE_CONFIRM)dir="LEFT";
-  else if(nav.rN>=CFG.SIDE_CONFIRM)dir="RIGHT";
-  if(!dir){nav.msg=(!r.side.L.clear&&!r.side.R.clear)?"Both directions blocked - STOP":"Confirming side clearance";return;}
-  if(!gyroFresh()){nav.msg="No gyro data - cannot turn - STOP";return;}
-  if(nav.turns>=CFG.MAX_TURNS){nav.msg="Turn limit reached - STOP (use the remote)";return;}
-  if(nav.lastDir&&dir!==nav.lastDir){
-    if(nav.rev>=CFG.MAX_REVERSALS){nav.msg="Direction reversal limit reached - STOP (use the remote)";return;}
-    nav.rev++;
-  }
-  startTurn(dir,false);
-}
-function driveCmd(){
-  const r=last,age=r?Date.now()-r.t:1e9;
-  if(!r||!r.valid||!r.obstacleClear)return"STOP";                // no valid data / near zone blocked
-  if(!lineOK())return"STOP";                                     // physical black line not reliably detected RIGHT NOW
-  if(age>CFG.FORWARD_MS||age>CFG.MAX_AGE)return"STOP";           // obstacle data outdated
-  if(!cameraHealthy())return"STOP";                              // camera problem
-  if(clearStreak<CFG.CLEAR_FRAMES)return"STOP";                  // obstacle check not yet confirmed clear
-  return"FORWARD";
-}
-// The ONLY source of autonomous commands: FORWARD, LEFT, RIGHT or STOP (null = not autonomous)
-function desired(){
-  if(mode==="ESTOP")return"STOP";
-  if(mode==="TEST")return nav.cmd;
-  if(mode!=="AUTO")return null;
-  if(nav.s==="TURN"||nav.s==="SETTLE")return nav.cmd;
-  if(nav.s==="DRIVE")return driveCmd();
-  return"STOP";                                                  // AVOID / FAULT
-}
-// send on change + repeat, and keep the heartbeat running in every mode
-function schedule(){
-  const now=Date.now(),dtm=schedPrev?Math.min(200,now-schedPrev):0;schedPrev=now;
-  navTick();
-  const want=desired();
-  if(want==="FORWARD"&&mode==="AUTO"&&nav.s==="DRIVE"){
-    nav.fwdMs+=dtm;
-    if(nav.fwdMs>=CFG.EPISODE_FWD_MS){nav.turns=0;nav.rev=0;nav.lastDir=null;nav.fwdMs=0;}
-  }
-  if(chr){
-    if(now-lastHbAt>=CFG.HB_MS){                                 // heartbeat: without it the ESP32 stops the motors (and ignores the RC)
-      lastHbAt=now;
-      if(!q.some(m=>m[0]==="h"))enqueueRaw("h"+CFG.HB_TIMEOUT+"\n");
+// Walk up each column until 3 non-floor pixels in a row
+function roadClear(p, f, tol) {
+  const bottom = H - 2, top = H*0.45|0;
+  const columns = [];
+  const zones = [0,1,2].map(z => {
+    const values = [];
+    for (let i = 0; i < 12; i++) {
+      const x = ((z + (i + 0.5)/12) * W/3) | 0;
+      let y = bottom, miss = 0;
+      while (y > top && miss < 3) miss = isFloor(p, (y--*W + x)*4, f, tol) ? 0 : miss + 1;
+      const clear = Math.max(0, Math.min(1, (bottom - y - (miss === 3 ? 3 : 0)) / (bottom - top)));
+      values.push(clear); columns.push({ x, clear });
     }
-    if(want){
-      if(want!==lastCmd||now-lastCmdAt>=CFG.HB){
-        if(want!==lastCmd)log("CMD "+want+(mode==="AUTO"&&nav.msg?" - "+nav.msg:""));
-        lastCmd=want;lastCmdAt=now;enqueue(want);
-      }
-    }
-  }
-}
-
-// ---------- AI worker ----------
-function failAll(err){for(const [id,p] of rpc){clearTimeout(p.t);p.rej(err);}rpc.clear();}
-function startWorker(){
-  if(worker){try{worker.terminate();}catch(e){}worker=null;}
-  const url=URL.createObjectURL(new Blob([$("wk").textContent],{type:"text/javascript"}));
-  worker=new Worker(url,{type:"module"});
-  worker.onmessage=e=>{
-    const d=e.data;
-    if(d.progress){setT("sAI",d.progress,"warn");return;}
-    const p=rpc.get(d.id);if(!p)return;
-    rpc.delete(d.id);clearTimeout(p.t);
-    if(d.error)p.rej(new Error(d.error));else p.res(d);
-  };
-  worker.onerror=e=>{
-    log("Worker error: "+(e.message||"failed to start (check internet / CDN access)"));
-    aiOK=false;setT("sAI","Failed","bad");failAll(new Error("AI worker error"));
-  };
-}
-function call(msg,transfer,ms){
-  return new Promise((res,rej)=>{
-    if(!worker){rej(new Error("AI worker not running"));return;}
-    const id=++rid;
-    const t=setTimeout(()=>{rpc.delete(id);rej(new Error("AI timeout"));},ms);
-    rpc.set(id,{res,rej,t});
-    worker.postMessage(Object.assign({id},msg),transfer||[]);
+    values.sort((a, b) => a - b);
+    return Math.round(values[2]*100);          // cautious: 3rd worst of 12 columns
   });
-}
-async function loadModels(){
-  setT("sAI","Starting AI...","warn");
-  startWorker();
-  await call({type:"init",cfg:{ORT:CFG.ORT,YOLO_URL:CFG.YOLO_URL,SEG_URL:CFG.SEG_URL,YOLO_SIZE:CFG.YOLO_SIZE,
-    SEG_W:CFG.SEG_W,SEG_H:CFG.SEG_H,CONF:CFG.CONF,IOU:CFG.IOU,WALK:WALK}},null,240000);
-  aiOK=true;log("Models loaded (background worker)");
+  return { zones, columns };
 }
 
-// ---------- camera ----------
-function cameraHealthy(){
-  return camOK&&track&&track.readyState==="live"&&!track.muted&&Date.now()-lastVF<1500;
-}
-function watchFrames(){
-  lastVF=Date.now();
-  if(video.requestVideoFrameCallback){
-    const cb=()=>{lastVF=Date.now();video.requestVideoFrameCallback(cb);};
-    video.requestVideoFrameCallback(cb);
-  }else setInterval(()=>{if(video.currentTime!==lastT){lastT=video.currentTime;lastVF=Date.now();}},200);
-}
-async function startCamera(){
-  if(starting||(camOK&&aiOK))return;starting=true;$("startBtn").disabled=true;
-  try{
-    if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)throw new Error("Camera needs HTTPS");
-    if(!stream){
-      stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:"environment"},width:{ideal:640},height:{ideal:360}}});
-      video.srcObject=stream;await video.play();
-      track=stream.getVideoTracks()[0];
-      track.onended=()=>{camOK=false;log("Camera track ended");};
-      track.onmute=()=>log("Camera track muted");
-      const vw=video.videoWidth,vh=video.videoHeight;
-      if(!vw||!vh)throw new Error("Camera gave no video size");
-      W=640;H=Math.round(640*vh/vw/2)*2;
-      frame.width=ov.width=ov2.width=W;frame.height=ov.height=ov2.height=H;
-      $("view").style.aspectRatio=W+"/"+H;
-      G=geo(W,H);MAP=null;watchFrames();
-    }
-    camOK=true;log("Camera "+W+"x"+H);
-    try{wakeLock=await navigator.wakeLock.request("screen");}catch(e){log("Wake lock unavailable");}
-    if(!aiOK)await loadModels();
-  }catch(e){log("Start failed: "+e.message);setT("sAI","Failed","bad");}
-  finally{starting=false;$("startBtn").disabled=false;}
+// ---------- DECISION ----------
+function decide([left, centre, right], need, s, now) {
+  if (now < s.reverseUntil) return "REVERSE";
+  if (centre >= need + (s.turning ? 10 : 0)) { s.turning = null; return "FORWARD"; }
+  if (s.turning) return s.turning;             // keep the same side until clear
+  s.turning = left >= right ? "LEFT" : "RIGHT";
+  if (left < need && right < need && centre < need) { s.reverseUntil = now + 400; return "REVERSE"; }
+  return s.turning;
 }
 
-// ---------- FOV calibration: one object on the floor, centred, 3 m from the camera ----------
-function calibrate(){
-  if(!G||!last||!last.dets||!last.dets.length){log("Calibrate: no object detected. Put a box on the floor 3 m ahead, centred, wait for AI, tap again");return;}
-  let best=null,ba=0;
-  for(const d of last.dets){
-    const cx=(d.x1+d.x2)/2;if(Math.abs(cx-W/2)>W*0.25)continue;
-    const a=(d.x2-d.x1)*(d.y2-d.y1);if(a>ba){ba=a;best=d;}
+// ---------- OBJECT NAMES (runs in a background worker) ----------
+const WORKER_CODE = `
+import { pipeline, RawImage } from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3";
+let model;
+try {
+  const gpu = !!(await navigator.gpu?.requestAdapter());
+  model = await pipeline("image-segmentation", "Xenova/segformer-b0-finetuned-ade-512-512",
+    gpu ? { device: "webgpu", dtype: "fp32" } : { device: "wasm", dtype: "q8" });
+  postMessage({ ready: gpu ? "GPU" : "CPU" });
+} catch (e) { postMessage({ error: e.message }); }
+
+onmessage = async ({ data }) => {
+  try {
+    const t0 = performance.now();
+    const image = new RawImage(data.pixels, data.width, data.height, 4).rgb();
+    const found = await model(image);
+    postMessage({ ms: performance.now() - t0,
+      found: found.map(f => ({ label: f.label, data: f.mask.data, width: f.mask.width, height: f.mask.height })) });
+  } catch (e) { postMessage({ error: e.message }); }
+};`;
+
+// These make the robot STOP. Everything else is left to the floor check.
+const STOP_FOR = ["person", "animal", "car", "bus", "truck", "van", "minibike", "motorbike", "bicycle", "stairs", "stairway"];
+// These are only named on screen
+const SHOW = [...STOP_FOR, "tree", "rock", "stone", "plant", "flower", "palm", "wall", "fence", "water", "chair", "table", "box", "pole"];
+
+// Which named things are in the lower part of the picture, and where
+function summarise(found) {
+  const seen = []; let stopFor = null;
+  for (const { label, data, width, height } of found) {
+    const names = label.toLowerCase().split(/[,;]/).map(n => n.trim());
+    const name = names.find(n => SHOW.includes(n));
+    if (!name) continue;
+    const count = [0, 0, 0];
+    for (let y = height * 0.25 | 0; y < height; y++)
+      for (let x = 0; x < width; x++)
+        if (data[y * width + x] > 127) count[x * 3 / width | 0]++;
+    const total = count[0] + count[1] + count[2];
+    if (total < width * height * 0.015) continue;           // ignore tiny patches
+    seen.push(name + " (" + ["left", "centre", "right"][count.indexOf(Math.max(...count))] + ")");
+    if (names.some(n => STOP_FOR.includes(n))) stopFor = name;
   }
-  if(!best){log("Calibrate: no object near the image centre");return;}
-  const alpha=Math.atan(CFG.CAM_H/3),den=Math.tan(alpha-G.tilt),num=best.y2-H/2;
-  if(Math.abs(den)<0.01||num/den<=0){log("Calibrate failed: box bottom edge does not fit 3 m with this tilt");return;}
-  const fy=num/den,v=2*Math.atan((H/2)/fy)*180/Math.PI;
-  if(!(v>=25&&v<=80)){log("Calibrate failed: result "+v.toFixed(1)+" deg is out of range");return;}
-  CFG.VFOV_DEG=v;try{localStorage.setItem("vfov",String(v));}catch(e){}
-  const t=G.tilt;G=geo(W,H);G.tilt=t;MAP=null;
-  log("Calibrated: vertical FOV "+v.toFixed(1)+" deg (saved)");
+  return { seen, stopFor };
 }
 
-// ---------- PHYSICAL BLACK LINE DETECTION (Hough transform) ----------
-// Plain image processing on the live video, independent of YOLO and SegFormer:
-//  grayscale -> 3x3 blur -> adaptive threshold (darker than the local mean AND clearly darker than the floor AND
-//  absolutely dark) -> one centre point per dark run in every image row -> HOUGH TRANSFORM (every point votes for all
-//  lines rho = x*cos(theta) + y*sin(theta) through it) -> strongest peak = line candidate -> collect the voting points,
-//  refit by least squares, verify (length, reach, gaps, width, contrast, straightness).
-// If no real black line is visible the result is found:false. Nothing is ever extrapolated or invented.
-function detectLineFrame(){
-  const out={found:false,why:"",pts:[],seg:null,mask:null,LW:0,rh:0,roiY:0,bottomY:0,cx:null,offset:null,angle:null,med:0,n:0,votes:0};
-  const fail=why=>{out.found=false;out.why=why;out.pts=[];out.seg=null;return out;};
-  const LW=CFG.LINE_W,LH=Math.max(8,Math.round(LW*H/W));
-  if(lc.width!==LW||lc.height!==LH){lc.width=LW;lc.height=LH;}
-  lctx.drawImage(video,0,0,LW,LH);
-  const d=lctx.getImageData(0,0,LW,LH).data;
-  const y0=Math.floor(LH*CFG.LINE_ROI_TOP),rh=LH-y0,n=LW*rh;
-  out.LW=LW;out.rh=rh;out.roiY=y0/LH*H;
-  // 1. grayscale of the lower region (ROI)
-  const g0=new Uint8Array(n);
-  for(let y=0;y<rh;y++)for(let x=0;x<LW;x++){
-    const i=4*((y+y0)*LW+x);
-    g0[y*LW+x]=(0.299*d[i]+0.587*d[i+1]+0.114*d[i+2]+0.5)|0;
-  }
-  // 2. 3x3 box blur (suppresses sensor noise and fine floor texture)
-  const g=new Uint8Array(n);
-  for(let y=0;y<rh;y++){
-    const ya=Math.max(0,y-1),yb=Math.min(rh-1,y+1);
-    for(let x=0;x<LW;x++){
-      const xa=Math.max(0,x-1),xb=Math.min(LW-1,x+1);
-      let s=0;
-      for(let yy=ya;yy<=yb;yy++)for(let xx=xa;xx<=xb;xx++)s+=g0[yy*LW+xx];
-      g[y*LW+x]=s/((yb-ya+1)*(xb-xa+1));
-    }
-  }
-  // 3. brightness of the floor = median of the ROI
-  const hist=new Uint32Array(256);
-  for(let i=0;i<n;i++)hist[g[i]]++;
-  let acc0=0,med=0;
-  for(let v=0;v<256;v++){acc0+=hist[v];if(acc0>=n/2){med=v;break;}}
-  out.med=med;
-  if(med<CFG.LINE_MIN_FLOOR)return fail("image too dark");
-  const darkLimit=Math.min(CFG.LINE_ABS_MAX,med*CFG.LINE_REL,med-CFG.LINE_MIN_CONTRAST);
-  // 4. adaptive threshold using an integral image for the local mean
-  const iw=LW+1,I=new Float64Array(iw*(rh+1));
-  for(let y=0;y<rh;y++){
-    let row=0;
-    for(let x=0;x<LW;x++){row+=g[y*LW+x];I[(y+1)*iw+x+1]=I[y*iw+x+1]+row;}
-  }
-  const R=CFG.LINE_WIN,cand=new Uint8Array(n);let dark=0;
-  for(let y=0;y<rh;y++){
-    const y1=Math.max(0,y-R),y2=Math.min(rh-1,y+R);
-    for(let x=0;x<LW;x++){
-      const idx=y*LW+x,v=g[idx];
-      if(v>darkLimit)continue;
-      const x1=Math.max(0,x-R),x2=Math.min(LW-1,x+R);
-      const s=I[(y2+1)*iw+x2+1]-I[y1*iw+x2+1]-I[(y2+1)*iw+x1]+I[y1*iw+x1];
-      if(v<s/((x2-x1+1)*(y2-y1+1))-CFG.LINE_C){cand[idx]=1;dark++;}
-    }
-  }
-  out.mask=cand;
-  if(dark<Math.max(30,CFG.LINE_MIN_AREA_FRAC*n))return fail("no black pixels");
-  if(dark>CFG.LINE_MAX_DARK_FRAC*n)return fail("too much dark area (shadow / dark floor)");
-  // 5. centre points: in every row, each horizontal dark run of plausible width gives one point (its centre)
-  const PX=[],PY=[],PS=[],PE=[],PG=[],maxRun=CFG.LINE_MAX_WIDTH*LW;
-  for(let y=0;y<rh;y++){
-    let x=0;
-    while(x<LW){
-      if(!cand[y*LW+x]){x++;continue;}
-      let e=x,sg=0;
-      while(e<LW&&cand[y*LW+e]){sg+=g[y*LW+e];e++;}
-      const w=e-x;
-      if(w>=CFG.LINE_RUN_MIN&&w<=maxRun){PX.push((x+e)/2);PY.push(y+.5);PS.push(x);PE.push(e);PG.push(sg/w);}
-      x=e;
-    }
-  }
-  const np=PX.length;
-  if(np<CFG.LINE_MIN_POINTS)return fail("too few line points");
-  // 6. Hough transform: every point votes for all lines (theta, rho) through it; theta = normal angle, 0 = vertical line
-  const TH=CFG.HOUGH_THETA_MAX,ST=CFG.HOUGH_THETA_STEP,nT=Math.floor(2*TH/ST)+1;
-  const cs=new Float32Array(nT),sn=new Float32Array(nT);
-  for(let t=0;t<nT;t++){const th=(-TH+t*ST)*Math.PI/180;cs[t]=Math.cos(th);sn[t]=Math.sin(th);}
-  const rOff=Math.ceil((rh+1)*Math.sin(TH*Math.PI/180))+3,nR=LW+2*rOff+3;
-  const acc=new Uint16Array(nT*nR);
-  for(let i=0;i<np;i++){
-    for(let t=0;t<nT;t++){
-      const r=Math.round(PX[i]*cs[t]+PY[i]*sn[t])+rOff;
-      acc[t*nR+r]++;
-    }
-  }
-  let bs=0,bt=0,br=0;                                   // peak = strongest cell (summed with its two rho neighbours)
-  for(let t=0;t<nT;t++){
-    for(let r=1;r<nR-1;r++){
-      const s=acc[t*nR+r-1]+acc[t*nR+r]+acc[t*nR+r+1];
-      if(s>bs){bs=s;bt=t;br=r;}
-    }
-  }
-  out.votes=bs;
-  if(bs<CFG.LINE_MIN_POINTS)return fail("Hough: no straight line");
-  // 7. points on the Hough line, least-squares refit (x = a*y + b), repeated 3 times
-  const th0=(-TH+bt*ST)*Math.PI/180;
-  let a=-Math.sin(th0)/Math.cos(th0),b=(br-rOff)/Math.cos(th0);
-  let inl=[];
-  for(let pass=0;pass<3;pass++){
-    inl=[];
-    for(let i=0;i<np;i++)if(Math.abs(PX[i]-(a*PY[i]+b))<=CFG.HOUGH_TOL)inl.push(i);
-    if(inl.length<CFG.LINE_MIN_POINTS)return fail("Hough: too few points on the line");
-    let sy=0,sx=0,syy=0,sxy=0;const m=inl.length;
-    for(const i of inl){sy+=PY[i];sx+=PX[i];syy+=PY[i]*PY[i];sxy+=PY[i]*PX[i];}
-    const den=m*syy-sy*sy;
-    if(Math.abs(den)<1e-6)return fail("Hough: degenerate line");
-    a=(m*sxy-sy*sx)/den;b=(sx-a*sy)/m;
-  }
-  // 8. verification of the Hough line
-  const rowHit=new Uint8Array(rh),ws=[];
-  let minY=rh,maxY=-1,sumG=0,ss=0;
-  for(const i of inl){
-    const y=PY[i]|0;rowHit[y]=1;
-    if(y<minY)minY=y;if(y>maxY)maxY=y;
-    sumG+=PG[i];ws.push(PE[i]-PS[i]);
-    const e=PX[i]-(a*PY[i]+b);ss+=e*e;
-  }
-  const rms=Math.sqrt(ss/inl.length);
-  let rows=0;for(let y=minY;y<=maxY;y++)rows+=rowHit[y];
-  const span=maxY-minY+1;
-  if(span<CFG.LINE_MIN_ROWS*rh)return fail("line too short");
-  if(maxY<rh*CFG.LINE_NEAR_FRAC)return fail("line does not reach the robot");
-  if(rows<CFG.LINE_MIN_COVER*span)return fail("line is broken");
-  if(med-sumG/inl.length<CFG.LINE_MIN_CONTRAST)return fail("line not dark enough");
-  ws.sort((p,q2)=>p-q2);
-  const mw=ws[ws.length>>1];
-  if(mw<CFG.LINE_MIN_WIDTH)return fail("line too thin (noise)");
-  if(span/mw<CFG.LINE_MIN_ASPECT)return fail("black object not elongated");
-  if(rms>CFG.LINE_MAX_RMS)return fail("not straight enough");
-  // 9. position and direction of the real line relative to the camera centre
-  const yN=maxY+.5,yF=minY+.5,cxB=a*yN+b;
-  out.found=true;out.why="";out.n=inl.length;
-  out.cx=cxB/LW;
-  out.offset=Math.max(-1,Math.min(1,(cxB-LW/2)/(LW/2)));      // -1 = far left ... 0 = under the camera centre ... +1 = far right
-  out.angle=Math.atan(-a)*180/Math.PI;                         // + = line leans to the right further ahead
-  out.bottomY=(yN+y0)/LH*H;
-  out.seg={x1:(a*yF+b)/LW*W,y1:(yF+y0)/LH*H,x2:cxB/LW*W,y2:out.bottomY};   // fitted line, only over the observed span
-  out.pts=inl.map(i=>({x:PX[i]/LW*W,y:(PY[i]+y0)/LH*H}));                  // only real voting points
-  for(const i of inl){const y=PY[i]|0;for(let x=PS[i];x<PE[i];x++)cand[y*LW+x]=2;}
-  return out;
-}
-function resetLine(){
-  L.state="NO LINE";L.good=0;L.bad=0;L.frameGood=false;L.cx=null;L.offset=null;L.angle=null;L.why="reset";L.t=0;
-}
-// lineApply: turns one raw detection into the stable state NO LINE / LINE DETECTED / LINE LOST
-function lineApply(res){
-  const now=Date.now();
-  if(res.found&&L.frameGood&&L.cx!==null&&Math.abs(res.cx-L.cx)>CFG.LINE_MAX_JUMP){
-    res.found=false;res.why="line position jumped";                     // inconsistent with the previous frame = not trusted
-  }
-  L.t=now;L.raw=res;
-  if(res.found){
-    L.frameGood=true;L.good++;L.bad=0;L.cx=res.cx;L.offset=res.offset;L.angle=res.angle;L.why="";
-    if(L.state!=="DETECTED"&&L.good>=CFG.LINE_ACQUIRE){
-      L.state="DETECTED";log("LINE DETECTED (Hough "+res.n+" pts)  offset "+Math.round(res.offset*100)+"%  angle "+res.angle.toFixed(0)+"\u00b0");
-    }
-  }else{
-    L.frameGood=false;L.good=0;L.bad++;L.why=res.why;
-    if(L.state==="DETECTED"&&L.bad>=CFG.LINE_LOSE){L.state="LOST";L.lostAt=now;L.cx=null;log("LINE LOST: "+res.why);}
-    else if(L.state==="LOST"&&now-L.lostAt>CFG.LINE_LOST_HOLD_MS){L.state="NO LINE";log("NO LINE");}
-  }
-}
-// forced loss (camera stalled / unavailable): no new image, so no line can be trusted
-function lineForceLost(why){
-  L.frameGood=false;L.good=0;L.bad=CFG.LINE_LOSE;L.why=why;L.cx=null;L.raw=null;
-  const now=Date.now();
-  if(L.state==="DETECTED"){L.state="LOST";L.lostAt=now;log("LINE LOST: "+why);}
-  else if(L.state==="LOST"&&now-L.lostAt>CFG.LINE_LOST_HOLD_MS)L.state="NO LINE";
-}
-// the ONE movement permission of the line detector
-function lineOK(){
-  return L.state==="DETECTED"&&L.frameGood&&L.t>0&&Date.now()-L.t<=CFG.LINE_MAX_AGE&&cameraHealthy();
-}
-function lineWord(){
-  const stale=L.t>0&&Date.now()-L.t>CFG.LINE_MAX_AGE;
-  if(L.state==="DETECTED")return stale||!L.frameGood?"LINE UNSTABLE":"LINE DETECTED";
-  if(L.state==="LOST")return"LINE LOST";
-  return"NO LINE";
-}
-function lineText(){
-  const w=lineWord();
-  if(w==="LINE DETECTED")return w+"  off "+(L.offset>=0?"+":"")+Math.round(L.offset*100)+"%  ang "+L.angle.toFixed(0)+"\u00b0"+(L.raw&&L.raw.n?"  ("+L.raw.n+" pts)":"");
-  if(w==="LINE UNSTABLE")return w+" ("+(L.why||"stale")+")";
-  if(w==="LINE LOST")return w+(L.why?" ("+L.why+")":"");
-  return L.good>0?w+" (confirming "+L.good+"/"+CFG.LINE_ACQUIRE+")":w+(L.why?" ("+L.why+")":"");
-}
-function lineTick(){
-  if(!camOK||!G||!track)return;
-  if(!cameraHealthy()){lineForceLost("camera unavailable");return;}
-  if(lastVF===L.seenVF)return;                       // no new camera frame yet: keep the old result, it ages out via LINE_MAX_AGE
-  L.seenVF=lastVF;
-  let res;
-  try{res=detectLineFrame();}
-  catch(e){log("Line detector error: "+e.message);lineForceLost("detector error");drawLine(null);return;}
-  lineApply(res);
-  drawLine(res);
-}
-function drawLine(res){
-  const c=ctx2;c.clearRect(0,0,W,H);
-  c.font="bold "+Math.round(W/32)+"px Arial";
-  if(res&&res.LW){
-    c.save();c.setLineDash([6,6]);c.lineWidth=1;c.strokeStyle="rgba(255,255,255,.35)";
-    c.beginPath();c.moveTo(0,res.roiY);c.lineTo(W,res.roiY);c.stroke();c.restore();   // top edge of the line search area
-    if(res.mask){                                                                    // red = dark candidates, green = accepted by the Hough line
-      const mw=res.LW,mh=res.rh;
-      if(lmc.width!==mw||lmc.height!==mh){lmc.width=mw;lmc.height=mh;}
-      const img=lmctx.createImageData(mw,mh),m=res.mask;
-      for(let i=0;i<m.length;i++){
-        if(!m[i])continue;
-        img.data[4*i]=m[i]===2?0:255;img.data[4*i+1]=m[i]===2?255:40;img.data[4*i+2]=40;img.data[4*i+3]=m[i]===2?150:80;
-      }
-      lmctx.putImageData(img,0,0);c.drawImage(lmc,0,res.roiY,W,H-res.roiY);
-    }
-    c.strokeStyle="rgba(255,255,255,.8)";c.lineWidth=2;                              // camera centre reference
-    c.beginPath();c.moveTo(W/2,H-26);c.lineTo(W/2,H);c.stroke();
-    if(res.found&&res.seg){
-      const col=L.state==="DETECTED"?"#ffeb3b":"#ff9100";
-      c.lineWidth=4;c.strokeStyle=col;c.beginPath();c.moveTo(res.seg.x1,res.seg.y1);c.lineTo(res.seg.x2,res.seg.y2);c.stroke();   // fitted Hough line
-      c.fillStyle="#ffffff";
-      for(const p of res.pts){c.beginPath();c.arc(p.x,p.y,1.8,0,6.2832);c.fill();}                                              // voting points
-      const lx=res.cx*W,ly=res.bottomY;                                              // line centre vs camera centre
-      c.lineWidth=2;c.strokeStyle="#ffffff";c.beginPath();c.moveTo(W/2,ly);c.lineTo(lx,ly);c.stroke();
-      c.fillStyle=col;c.beginPath();c.arc(lx,ly,6,0,6.2832);c.fill();
-    }
-  }
-  const w=lineWord();
-  c.fillStyle=w==="LINE DETECTED"?"#00e676":w==="NO LINE"?"#ff5252":"#ffc107";
-  c.fillText(w,8,Math.round(W/32)+4);
+let worker = null, aiReady = false, aiBusy = false, aiNext = 0, hazard = null;
+const snap = document.createElement("canvas");
+snap.width = 320; snap.height = 240;
+const snapCtx = snap.getContext("2d", { willReadFrequently: true });
+
+function stopObjects(message) {
+  worker?.terminate();
+  worker = null; aiReady = false; aiBusy = false; hazard = null;
+  $("ai").textContent = message;
+  $("objects").textContent = "Objects: -";
 }
 
-// ---------- frame analysis: obstacle zones + left/right near sectors ----------
-function analyze(dets,seg,capAt){
-  applyTilt();
-  if(!MAP||MAP.W!==W||MAP.H!==H||MAP.mw!==seg.w||MAP.mh!==seg.h)MAP=buildMap(seg.w,seg.h);
-  const fc=[0,0,0],sf=[0,0];
-  for(let i=0;i<seg.free.length;i++){
-    const z=MAP.zone[i];if(z>=0&&seg.free[i])fc[z]++;
-    const s=MAP.side[i];if(s&&seg.free[i])sf[s-1]++;
-  }
-  const ratio=fc.map((f,z)=>MAP.tot[z]>=8?f/MAP.tot[z]:null);
-  const objN=[0,0,0],objB=[0,0,0],sObj=[0,0],rad=Math.PI/180,sideOK=MAP.bh>MAP.bl+3;
-  let nearBlock=Infinity;
-  for(const d of dets){
-    const dist=distAtRow(Math.min(d.y2,H));d.dist=dist;d.blk=false;
-    const z=zoneOf(dist);if(z>=0)objN[z]++;
-    const dd=isFinite(dist)?dist:CFG.Z3-0.01,hw=halfWD(dd);
-    if(d.x2>W/2-hw&&d.x1<W/2+hw){
-      const zb=dd<CFG.Z1?0:dd<CFG.Z2+CFG.STOP_MARGIN?1:dd<CFG.Z3?2:-1;
-      if(zb>=0){
-        objB[zb]++;
-        const stops=zb===0||(zb===1&&CFG.STOP_MIDDLE)||(zb===2&&CFG.STOP_FAR);
-        if(stops){d.blk=true;if(dd<nearBlock)nearBlock=dd;}
-      }
-    }
-    if(sideOK&&isFinite(dist)&&dist<CFG.Z1){          // objects in the left / right near sector (YOLO)
-      const b1=Math.atan((d.x1-W/2)/G.fy)/rad,b2=Math.atan((d.x2-W/2)/G.fy)/rad;
-      if(b2>-MAP.bh&&b1<-MAP.bl)sObj[0]++;
-      if(b2>MAP.bl&&b1<MAP.bh)sObj[1]++;
-    }
-  }
-  const blocked=[0,1,2].map(z=>objB[z]>0||(ratio[z]!==null&&ratio[z]<CFG.FREE_MIN_Z[z]));
-  // PERMISSION RULE:  physical black line detected + near zone clear = FORWARD, everything else = STOP.
-  // obstacleClear is the obstacle part only (YOLO + zones); the live line state is added on top of it.
-  let obstacleClear=false,reason,valid=true;
-  if(!seg.free||!seg.free.length||ratio[0]===null){valid=false;reason="Path/free space not detected - STOP";}
-  else if(blocked[0])reason="Near zone blocked - STOP";
-  else if(CFG.STOP_MIDDLE&&blocked[1])reason="Middle zone blocked - STOP";
-  else if(CFG.STOP_FAR&&blocked[2])reason="Far zone blocked - STOP";
-  else obstacleClear=true;
-  let decision="STOP";
-  if(obstacleClear){
-    if(lineOK()){decision="FORWARD";reason="Black line detected + near zone clear"+((blocked[1]||blocked[2])?" (middle/far obstacle shown only)":"");}
-    else reason=lineWord()+" - STOP";
-  }
-  const mk=k=>{
-    const obs=sideOK&&MAP.st[k]>=CFG.SIDE_MIN_PIX,rt=obs?sf[k]/MAP.st[k]:null;
-    return{obs,ratio:rt,obj:sObj[k],clear:obs&&rt>=CFG.SIDE_FREE_MIN&&sObj[k]===0};
+function startObjects() {
+  if (worker || !$("names").checked) return;
+  $("ai").textContent = "Object AI: loading (robot can already drive)";
+  worker = new Worker(URL.createObjectURL(new Blob([WORKER_CODE], { type: "text/javascript" })), { type: "module" });
+  worker.onerror = () => stopObjects("Object AI failed to load. Floor check still works.");
+  worker.onmessage = ({ data }) => {
+    if (data.error) return stopObjects("Object AI error: " + data.error);
+    if (data.ready) { aiReady = true; $("ai").textContent = "Object AI ready (" + data.ready + ")"; return; }
+    const result = summarise(data.found);
+    hazard = result.stopFor;                                 // stays until the next result
+    aiBusy = false;
+    aiNext = performance.now() + 100;                        // leave time for the floor check
+    $("ai").textContent = "Object AI: " + Math.round(data.ms) + " ms per picture";
+    $("objects").textContent = "Objects: " + (result.seen.join(", ") || "none");
   };
-  return{valid,decision,obstacleClear,reason,ratio,objN,blocked,dets,seg,nearBlock,side:{L:mk(0),R:mk(1)},capAt,t:Date.now()};
 }
 
-// ---------- drawing / UI ----------
-function draw(r){
-  ctx.clearRect(0,0,W,H);
-  const s=r.seg;
-  if(mcv.width!==s.w||mcv.height!==s.h){mcv.width=s.w;mcv.height=s.h;}
-  const img=mctx.createImageData(s.w,s.h);
-  for(let i=0;i<s.free.length;i++){const f=s.free[i];img.data[4*i]=f?0:255;img.data[4*i+1]=f?255:0;img.data[4*i+2]=0;img.data[4*i+3]=f?35:30;}
-  mctx.putImageData(img,0,0);ctx.drawImage(mcv,0,0,W,H);
-  const bounds=[0,CFG.Z1,CFG.Z2,CFG.Z3],dB=Math.max(0.01,distAtRow(H));
-  ctx.font="bold "+Math.round(W/45)+"px Arial";
-  for(let z=0;z<3;z++){
-    const lo=Math.max(bounds[z],dB),hi=bounds[z+1];
-    const yl=rowAtDist(lo),yh=rowAtDist(hi),wl=halfW(lo),wh=halfW(hi);
-    ctx.beginPath();ctx.moveTo(W/2-wl,yl);ctx.lineTo(W/2+wl,yl);ctx.lineTo(W/2+wh,yh);ctx.lineTo(W/2-wh,yh);ctx.closePath();
-    ctx.fillStyle=r.blocked[z]?"rgba(255,60,60,.28)":"rgba(0,230,118,.14)";ctx.fill();
-    ctx.strokeStyle="#fff";ctx.lineWidth=1;ctx.stroke();
-    ctx.fillStyle="#fff";ctx.fillText(["0-3m","3-6m","6-10m"][z],W/2-wh+4,yh+Math.round(W/40));
-  }
-  if(MAP&&MAP.bh>MAP.bl+3&&r.side){                     // left / right near sectors used for the turn decision
-    const yT=rowAtDist(CFG.Z1);
-    for(const [sg,key] of [[-1,"L"],[1,"R"]]){
-      const xa=W/2+sg*MAP.xl,xb=W/2+sg*MAP.xh;
-      ctx.fillStyle=r.side[key].clear?"rgba(0,230,118,.20)":"rgba(255,60,60,.22)";
-      ctx.fillRect(Math.min(xa,xb),yT,Math.abs(xb-xa),H-yT);
-    }
-  }
-  ctx.lineWidth=2;
-  for(const d of r.dets){
-    ctx.strokeStyle=d.blk?"#ff1744":"#00d9ff";ctx.strokeRect(d.x1,d.y1,d.x2-d.x1,d.y2-d.y1);
-    ctx.fillStyle=ctx.strokeStyle;
-    ctx.fillText(d.name+" "+Math.round(d.score*100)+"% "+(isFinite(d.dist)?d.dist.toFixed(1)+"m":""),d.x1,Math.max(14,d.y1-4));
-  }
-}
-function sideTxt(s){return!s.obs?"NO VIEW (counts as blocked)":(s.clear?"CLEAR ":"BLOCKED ")+Math.round(s.ratio*100)+"%"+(s.obj?" +"+s.obj+" obj":"");}
-function ui(){
-  const cmd=desired()||(mode==="REMOTE"?"REMOTE":"STOP");
-  setT("cmd",cmd,cmd==="FORWARD"?"ok":cmd==="STOP"?"bad":"warn");
-  setT("reason",(mode==="AUTO"&&nav.msg?nav.msg+" | ":"")+(last?last.reason+(last.valid?"":" (invalid)"):"Idle"));
-  setT("sCam",!camOK?"Off":cameraHealthy()?"OK "+W+"x"+H:"STALLED",cameraHealthy()?"ok":camOK?"bad":"");
-  if(aiOK){
-    const age=last?Date.now()-last.t:99999,paused=(mode==="AUTO"||mode==="TEST")&&Date.now()<nav.armAt;
-    setT("sAI",paused?"PAUSED (moving/settling)":age>CFG.MAX_AGE?"STALE "+(age/1000).toFixed(1)+"s":"OK "+fps.toFixed(1)+" fps",paused?"warn":age>CFG.MAX_AGE?"bad":"ok");
-  }
-  const bleFail=!chr&&!bleMsg&&bleErr&&Date.now()-bleErrAt<30000;
-  setT("sBle",chr?"Connected":(bleMsg||(bleFail?"FAILED: "+bleErr:"Disconnected")),chr?"ok":bleMsg?"warn":"bad");
-  setT("sMode",mode==="AUTO"?"AUTONOMOUS":mode==="ESTOP"?"E-STOP":mode==="TEST"?"TURN TEST":"REMOTE",mode==="AUTO"?"ok":mode==="ESTOP"?"bad":"warn");
-  setT("sNav",(mode==="AUTO"||mode==="TEST")?nav.s+(nav.s==="TURN"?" "+nav.dir+" "+nav.prog.toFixed(0)+"\u00b0/"+CFG.TURN_DEG+"\u00b0":""):"--",nav.s==="FAULT"?"bad":nav.s==="TURN"?"warn":"ok");
-  setT("sGyro",gyroFresh()?"OK "+gyro.rate.toFixed(1)+"\u00b0/s":"NO DATA",gyroFresh()?"ok":"bad");
-  setT("sSent",lastSent);
-  if(G)setT("sTilt",(G.tilt*180/Math.PI).toFixed(1)+"\u00b0 "+(sensorTiltOK()?"(sensor)":"(config)"));
-  if(camOK){const w=lineWord();setT("sLane",lineText(),w==="LINE DETECTED"?"ok":w==="NO LINE"?"bad":"warn");}
-  else setT("sLane","--");
-  if(last){
-    setT("sObs",last.nearBlock!==undefined&&isFinite(last.nearBlock)?last.nearBlock.toFixed(1)+" m":"none");
-    if(last.side){
-      setT("sLs",sideTxt(last.side.L),last.side.L.clear?"ok":"bad");
-      setT("sRs",sideTxt(last.side.R),last.side.R.clear?"ok":"bad");
-    }
-    for(let z=0;z<3;z++){
-      setT("o"+z,String(last.objN[z]));
-      setT("f"+z,last.ratio[z]===null?"--":Math.round(last.ratio[z]*100)+"%");
-      setT("b"+z,last.blocked[z]?"BLOCKED":"clear",last.blocked[z]?"bad":"ok");
-    }
-  }
+// Hand a picture to the worker only when it is free (never waits)
+function askObjects(now) {
+  if (!aiReady || aiBusy || now < aiNext) return;
+  aiBusy = true;
+  snapCtx.drawImage(video, 0, 0, snap.width, snap.height);
+  const { data } = snapCtx.getImageData(0, 0, snap.width, snap.height);
+  worker.postMessage({ pixels: data, width: snap.width, height: snap.height }, [data.buffer]);
 }
 
-// ---------- main AI loop (YOLO + SegFormer obstacle detection only) ----------
-async function loop(){
-  for(;;){
-    if(!camOK||!aiOK){await sleep(200);continue;}
-    // wait while the robot is moving / settling so every picture is taken at rest
-    while((mode==="AUTO"||mode==="TEST")&&Date.now()<nav.armAt)await sleep(50);
-    const t0=performance.now();
-    let capAt=Date.now();
-    try{
-      if(!cameraHealthy())throw new Error("Camera stopped or frozen");
-      capAt=Date.now();
-      fctx.drawImage(video,0,0,W,H);
-      const bmp=await createImageBitmap(frame);
-      const res=await call({type:"infer",bitmap:bmp,W:W,H:H},[bmp],20000);
-      if(!res||!Array.isArray(res.dets)||!res.free||!res.w||!res.h||res.free.length!==res.w*res.h)throw new Error("Invalid AI output");
-      const dets=res.dets.map(d=>({x1:d.x1,y1:d.y1,x2:d.x2,y2:d.y2,score:d.score,name:COCO[d.cls]||"object"}));
-      const seg={free:res.free,w:res.w,h:res.h};
-      last=analyze(dets,seg,capAt);draw(last);
-    }catch(e){
-      last={valid:false,decision:"STOP",obstacleClear:false,reason:"AI/camera error: "+e.message+" - STOP",t:Date.now(),capAt,
-        ratio:[null,null,null],objN:[0,0,0],blocked:[true,true,true],dets:[],seg:null,
-        nearBlock:Infinity,side:NOSIDE};
-      log(last.reason);
-      await sleep(300);
+$("names").onchange = () => $("names").checked ? startObjects() : stopObjects("Object AI off");
+
+// ---------- ONE CAMERA FRAME ----------
+function frame() {
+  video.requestVideoFrameCallback(frame);
+  const t0 = performance.now();
+  ctx.drawImage(video, 0, 0, W, H);
+  pixels = ctx.getImageData(0, 0, W, H).data;
+
+  let action = held ?? "STOP";
+  if (floor) {
+    const need = +$("need").value;
+    const road = roadClear(pixels, floor, +$("tol").value);
+    if (running && !held) {
+      if (hazard) {                            // person, animal, vehicle or stairs
+        action = "STOP";
+        state = { turning: null, reverseUntil: 0 };
+      } else action = decide(road.zones, need, state, t0);
     }
-    clearStreak=(last.valid&&last.obstacleClear)?clearStreak+1:0;
-    navOnFrame(last);                       // state machine reacts before the next picture is taken
-    fps=1000/Math.max(1,performance.now()-t0);
-    await sleep(0);
+
+    ctx.fillStyle = "#0f6";
+    for (const c of road.columns) ctx.fillRect(c.x, H - 2 - c.clear*H*0.54, 2, c.clear*H*0.54);
+    ["zl","zc","zr"].forEach((id, i) => {
+      $(id).textContent = ["L ","C ","R "][i] + road.zones[i] + "%";
+      $(id).style.background = road.zones[i] >= need ? "#2e7d32" : "#c62828";
+    });
   }
+  if ((running || held) && !$("dry").checked) keep(action);
+  $("action").textContent = running && hazard ? "STOP: " + hazard : action;
+  if (running) status("Autonomous: " + (performance.now() - t0).toFixed(1) + " ms per frame");
+  askObjects(performance.now());
 }
 
-setInterval(()=>{schedule();ui();},100);
-setInterval(lineTick,CFG.LINE_INTERVAL_MS);           // black-line detector: own fast loop, independent of the AI loop
-document.addEventListener("visibilitychange",()=>{if(document.hidden&&(mode==="AUTO"||mode==="TEST")){emergencyStop();log("Page hidden - stopped");}});
+// ---------- BUTTONS ----------
+function halt() {
+  running = false; held = null;
+  state = { turning: null, reverseUntil: 0 };
+  send("REMOTE");                              // firmware stops the motors
+}
 
-// ---------- buttons ----------
-function bind(id,name,fn){$(id).addEventListener("click",()=>{log("Button: "+name);fn();});}
-bind("startBtn","START CAMERA",startCamera);
-bind("connectBtn","CONNECT ESP32",connectBLE);
-bind("autoBtn","AUTONOMOUS MODE",goAuto);
-bind("remoteBtn","REMOTE MODE",goRemote);
-bind("calBtn","CALIBRATE FOV",calibrate);
-bind("tL","TEST LEFT TURN",()=>runTest("LEFT"));
-bind("tR","TEST RIGHT TURN",()=>runTest("RIGHT"));
-$("estop").addEventListener("pointerdown",emergencyStop);
-$("estop").addEventListener("click",emergencyStop);
-(async function envCheck(){
-  const lines=[];let bad=false;
-  const secure=window.isSecureContext;
-  lines.push((secure?"OK  ":"FAIL")+"  Secure page (HTTPS): "+(secure?"yes":"NO - opened as "+location.protocol+" - Bluetooth and camera are blocked"));
-  if(!secure)bad=true;
-  const hasBT=!!navigator.bluetooth;
-  lines.push((hasBT?"OK  ":"FAIL")+"  Web Bluetooth: "+(hasBT?"supported":"NOT supported - use Chrome on Android (not iPhone, Firefox, or an in-app browser)"));
-  if(!hasBT)bad=true;
-  if(hasBT&&navigator.bluetooth.getAvailability){
-    try{const a=await navigator.bluetooth.getAvailability();lines.push((a?"OK  ":"FAIL")+"  Phone Bluetooth: "+(a?"on":"OFF or unavailable - turn Bluetooth on"));if(!a)bad=true;}catch(e){}
-  }
-  lines.push((navigator.mediaDevices?"OK  ":"FAIL")+"  Camera API: "+(navigator.mediaDevices?"available":"needs HTTPS"));
-  const el=$("env");el.textContent=lines.join("\n");el.style.color=bad?"#ff8a80":"#9fb0c0";
-})();
-loop();
-log("Ready. Serve over HTTPS. Close the OpenBot app / nRF Connect first (the ESP32 accepts one phone). Order: START CAMERA (Hough line detection starts at once), CONNECT ESP32 (pick 'OpenBot ZK5AD'), TEST LEFT/RIGHT TURN (a few times), AUTONOMOUS MODE (needs a black line on the floor).");
+$("learn").onclick = () => {
+  if (!pixels) return;
+  halt(); floor = learnFloor(pixels); ready(); status("Floor learned");
+};
+$("start").onclick = () => { held = null; running = true; send("CAM"); };
+$("stop").onclick = () => { halt(); status("Stopped"); };
+$("dry").onchange = () => { halt(); ready(); };
+
+for (const button of document.querySelectorAll(".pad button")) {
+  button.onpointerdown = e => {
+    button.setPointerCapture(e.pointerId);
+    running = false; send("CAM"); held = button.dataset.cmd;
+  };
+  button.onpointerup = button.onpointercancel = () => { if (held) halt(); };
+  button.oncontextmenu = e => e.preventDefault();
+}
+document.addEventListener("visibilitychange", () => { if (document.hidden) halt(); });
+
+// ---------- CAMERA ----------
+try {
+  video.srcObject = await navigator.mediaDevices.getUserMedia(
+    { video: { facingMode: "environment", width: 640, height: 480, frameRate: { ideal: 60 } } });
+  await video.play();
+  video.requestVideoFrameCallback(frame);
+  status("Point at clear floor, then press Learn floor");
+  startObjects();
+} catch (e) { status("Camera: " + e.message); }
 </script>
-<div class="small" style="text-align:center;margin:10px">— end of page —</div>
-</body></html>
+</body>
+</html>
