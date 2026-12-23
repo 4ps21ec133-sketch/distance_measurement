@@ -23,7 +23,6 @@
 <canvas id="view" width="160" height="120"></canvas>
 <div class="zones"><div id="zl">L</div><div id="zc">C</div><div id="zr">R</div></div>
 <div id="action">STOP</div>
-<div id="objects">Objects: -</div>
 <div id="status">Starting camera...</div>
 
 <button id="connect">Connect robot</button>
@@ -39,13 +38,11 @@
   <button data-cmd="RIGHT">Right</button>
 </div>
 
-<label><input type="checkbox" id="names"> Name objects with Cosmos (needs your computer)</label>
-<label>Computer address: <input id="url" placeholder="https://xxxx.trycloudflare.com"></label>
-<label>Secret key: <input id="key" type="password"></label>
-<div id="ai">Cosmos off</div>
 <label><input type="checkbox" id="dry"> Test mode (do not move)</label>
 <label>Clear road needed (%): <span id="nv"></span><br><input type="range" id="need" min="20" max="90" step="5" value="50"></label>
 <label>Floor colour tolerance: <span id="tv"></span><br><input type="range" id="tol" min="1.5" max="6" step="0.25" value="3"></label>
+
+<label>Edge limit (higher = ignore more lines): <span id="ev"></span><br><input type="range" id="edge" min="1" max="3" step="0.25" value="1.5"></label>
 
 <script type="module">
 const SERVICE = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
@@ -60,7 +57,7 @@ let characteristic = null, floor = null, pixels = null;
 let running = false, held = null;
 let state = { turning: null, reverseUntil: 0 };
 
-for (const [s, o] of [["need","nv"],["tol","tv"]]) {
+for (const [s, o] of [["need","nv"],["tol","tv"],["edge","ev"]]) {
   const show = () => $(o).textContent = $(s).value;
   $(s).oninput = show; show();
 }
@@ -112,7 +109,23 @@ function learnFloor(p) {
   const mean = sum.map(v => v/n);
   // minimum spread so a very plain floor is not judged too strictly
   const dev = sq.map((v, k) => Math.max(Math.sqrt(Math.max(0, v/n - mean[k]**2)), [14,5,5][k]));
-  return { mean, dev };
+  // how strong are the lines that the clear floor already has (grain, noise)?
+  const steps = [];
+  for (let y = H*0.75|0; y < H; y++)
+    for (let x = W*0.25|0; x < W*0.75; x++) steps.push(step(p, x, y));
+  steps.sort((a, b) => a - b);
+  return { mean, dev, grain: steps[steps.length*0.98|0] };
+}
+
+// ---------- EDGES ----------
+// Brightness change between a pixel and the one 2 rows above it
+function step(p, x, y) {
+  const i = (y*W + x)*4, j = i - 2*W*4;
+  return Math.abs(0.299*(p[i] - p[j]) + 0.587*(p[i+1] - p[j+1]) + 0.114*(p[i+2] - p[j+2]));
+}
+// A real boundary is wide: at least 2 of 3 neighbouring points must see it
+function isEdge(p, x, y, limit) {
+  return (step(p, x-2, y) > limit) + (step(p, x, y) > limit) + (step(p, x+2, y) > limit) >= 2;
 }
 
 function isFloor(p, i, f, tol) {
@@ -125,8 +138,9 @@ function isFloor(p, i, f, tol) {
          Math.abs(cr - f.mean[2]) < f.dev[2]*tol;
 }
 
-// Walk up each column until 3 non-floor pixels in a row
-function roadClear(p, f, tol) {
+// Walk up each column until 3 non-floor pixels in a row, or an edge
+function roadClear(p, f, tol, edgeGain) {
+  const limit = Math.max(8, f.grain*edgeGain);
   const bottom = H - 2, top = H*0.45|0;
   const columns = [];
   const zones = [0,1,2].map(z => {
@@ -134,8 +148,13 @@ function roadClear(p, f, tol) {
     for (let i = 0; i < 12; i++) {
       const x = ((z + (i + 0.5)/12) * W/3) | 0;
       let y = bottom, miss = 0;
-      while (y > top && miss < 3) miss = isFloor(p, (y--*W + x)*4, f, tol) ? 0 : miss + 1;
-      const clear = Math.max(0, Math.min(1, (bottom - y - (miss === 3 ? 3 : 0)) / (bottom - top)));
+      let edgeAt = 0;
+      while (y > top && miss < 3) {
+        if (isEdge(p, x, y, limit)) { edgeAt = y; break; }
+        miss = isFloor(p, (y--*W + x)*4, f, tol) ? 0 : miss + 1;
+      }
+      const free = edgeAt ? bottom - edgeAt : bottom - y - (miss === 3 ? 3 : 0);
+      const clear = Math.max(0, Math.min(1, free / (bottom - top)));
       values.push(clear); columns.push({ x, clear });
     }
     values.sort((a, b) => a - b);
@@ -154,60 +173,6 @@ function decide([left, centre, right], need, s, now) {
   return s.turning;
 }
 
-// ---------- OBJECT NAMES (Cosmos 3 Edge on your computer) ----------
-const STOP_WORDS = /\b(person|people|man|woman|child|animal|dog|cat|cow|goat|horse|vehicle|car|bus|truck|motorcycle|motorbike|scooter|bicycle|bike|stairs)\b/;
-
-// Reply looks like "person:left, rock:centre" or "none"
-function summarise(text) {
-  const clean = text.replace(/<think>[\s\S]*?<\/think>/g, "").toLowerCase();
-  const seen = []; let stopFor = null;
-  for (const [, name, side] of clean.matchAll(/([a-z][a-z ]*?)\s*:\s*(left|centre|center|right)/g)) {
-    seen.push(name.trim() + " (" + side + ")");
-    const hit = name.match(STOP_WORDS);
-    if (hit) stopFor = hit[1];
-  }
-  return { seen, stopFor, understood: seen.length > 0 || /\bnone\b/.test(clean) };
-}
-
-let aiBusy = false, aiNext = 0, hazard = null, aiRun = 0;
-const snap = document.createElement("canvas");
-snap.width = 480; snap.height = 360;
-
-function stopObjects(message) {
-  aiRun++; hazard = null;                      // ignore any reply still on its way
-  $("ai").textContent = message;
-  $("objects").textContent = "Objects: -";
-}
-
-// Sends one picture at a time. The camera loop never waits for the answer.
-async function askObjects(now) {
-  const url = $("url").value.trim().replace(/\/+$/, "");
-  if (!$("names").checked || !url || aiBusy || now < aiNext) return;
-  aiBusy = true;
-  const myRun = aiRun, t0 = performance.now();
-  try {
-    snap.getContext("2d").drawImage(video, 0, 0, snap.width, snap.height);
-    const jpeg = await new Promise(r => snap.toBlob(r, "image/jpeg", 0.7));
-    const response = await fetch(url + "/describe", {
-      method: "POST", body: jpeg, signal: AbortSignal.timeout(15000),
-      headers: { "Content-Type": "image/jpeg", "X-Key": $("key").value } });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error);
-    if (myRun !== aiRun) return;
-    const result = summarise(data.text);
-    hazard = result.stopFor;                   // stays until the next reply
-    $("ai").textContent = "Cosmos: " + ((performance.now() - t0) / 1000).toFixed(1) + " s per picture";
-    $("objects").textContent = "Objects: " + (result.understood ? result.seen.join(", ") || "none" : "unclear reply: " + data.text.slice(0, 80));
-    aiNext = performance.now() + 500;
-  } catch (e) {
-    if (myRun !== aiRun) return;
-    stopObjects("Cosmos not reachable: " + e.message + " (floor check still works)");
-    aiNext = performance.now() + 5000;
-  } finally { aiBusy = false; }
-}
-
-$("names").onchange = () => stopObjects($("names").checked ? "Cosmos: waiting for first reply" : "Cosmos off");
-
 // ---------- ONE CAMERA FRAME ----------
 function frame() {
   video.requestVideoFrameCallback(frame);
@@ -218,13 +183,8 @@ function frame() {
   let action = held ?? "STOP";
   if (floor) {
     const need = +$("need").value;
-    const road = roadClear(pixels, floor, +$("tol").value);
-    if (running && !held) {
-      if (hazard) {                            // person, animal, vehicle or stairs
-        action = "STOP";
-        state = { turning: null, reverseUntil: 0 };
-      } else action = decide(road.zones, need, state, t0);
-    }
+    const road = roadClear(pixels, floor, +$("tol").value, +$("edge").value);
+    if (running && !held) action = decide(road.zones, need, state, t0);
 
     ctx.fillStyle = "#0f6";
     for (const c of road.columns) ctx.fillRect(c.x, H - 2 - c.clear*H*0.54, 2, c.clear*H*0.54);
@@ -234,9 +194,8 @@ function frame() {
     });
   }
   if ((running || held) && !$("dry").checked) keep(action);
-  $("action").textContent = running && hazard ? "STOP: " + hazard : action;
+  $("action").textContent = action;
   if (running) status("Autonomous: " + (performance.now() - t0).toFixed(1) + " ms per frame");
-  askObjects(performance.now());
 }
 
 // ---------- BUTTONS ----------
