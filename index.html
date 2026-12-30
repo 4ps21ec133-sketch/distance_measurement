@@ -1,0 +1,1017 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Robot</title>
+<style>
+  body { font-family:sans-serif; background:#111; color:#eee; margin:0; padding:12px; text-align:center; touch-action:manipulation; }
+  canvas { width:100%; max-width:420px; border-radius:8px; }
+  button { font-size:17px; padding:13px 16px; margin:4px; border:0; border-radius:8px; background:#2d6cdf; color:#fff; user-select:none; }
+  button:disabled { opacity:.4; }
+  #stop { background:#c62828; }
+  .zones { display:flex; max-width:420px; margin:8px auto; gap:4px; }
+  .zones div { flex:1; padding:10px 0; background:#444; border-radius:6px; }
+  label { display:block; margin:8px 0; }
+  input[type=range] { width:80%; max-width:320px; }
+  #action { font-size:28px; margin:6px; }
+  .pad button { touch-action:none; }
+</style>
+</head>
+<body>
+<video id="video" autoplay playsinline muted style="position:absolute;width:1px;height:1px;opacity:0"></video>
+<canvas id="view" width="160" height="120"></canvas>
+<div class="zones"><div id="zl">L</div><div id="zc">C</div><div id="zr">R</div></div>
+<div id="action">STOP</div>
+<div id="status">Starting camera...</div>
+
+<button id="connect">Connect robot</button>
+<button id="learn">Learn floor</button>
+<button id="start" disabled>Start auto</button>
+<button id="stop">STOP</button>
+
+<p>Motor test (press and hold)</p>
+<div class="pad">
+  <button data-cmd="FORWARD">Forward</button><br>
+  <button data-cmd="LEFT">Left</button>
+  <button data-cmd="REVERSE">Reverse</button>
+  <button data-cmd="RIGHT">Right</button>
+</div>
+
+<label><input type="checkbox" id="dry"> Test mode (do not move)</label>
+<label><input type="checkbox" id="unstick" checked> Reverse 0.5 m when stuck (nothing checks behind)</label>
+<label>Stuck if picture changes less than: <input id="still" type="number" value="3" min="1" max="30" step="0.5" style="width:55px"></label>
+<label>Decide stuck after (seconds): <input id="wait" type="number" value="1" min="0.6" max="5" step="0.1" style="width:55px"></label>
+<label>Stop after this many stuck tries in a minute (0 = never stop): <input id="tries" type="number" value="0" min="0" max="50" style="width:55px"></label>
+<div id="stuckInfo">Picture change: -</div>
+<div id="whyStuck" style="color:#ffd54f"></div>
+<label>Clear road needed (%): <span id="nv"></span><br><input type="range" id="need" min="20" max="90" step="5" value="50"></label>
+<label>Floor colour tolerance: <span id="tv"></span><br><input type="range" id="tol" min="1.5" max="6" step="0.25" value="3"></label>
+
+<hr>
+<p>GPS route. Example: forward 5, left, right, reverse<br>
+  <textarea id="cmds" rows="3" style="width:90%;max-width:400px;font-size:17px">forward 5, left, reverse 1</textarea><br>
+  Seconds for 1 m (moves up to 5 m are timed)<br>
+  Forward / reverse: <input id="perM" type="number" value="5" min="0.1" step="0.1" style="width:55px">
+  <br>Seconds for a 90&deg; turn (left / right): <input id="turnSec" type="number" value="2.5" min="0.3" step="0.1" style="width:55px"></p>
+<p>OpenBot sketch speed (60-255). Drive: <input id="drive" type="number" value="180" min="60" max="255" style="width:60px">
+  Turn: <input id="spin" type="number" value="150" min="60" max="255" style="width:60px"></p>
+<label><input type="checkbox" id="swap"> Swap left and right motors</label>
+<button id="gpsOn">Start GPS</button><button id="gpsRun">Run GPS route</button>
+<div id="dbg" style="font-size:20px;margin:6px">GPS command: STOP</div>
+<div id="gi">GPS off</div>
+<div id="gs" style="font-size:18px;color:#ffd54f;min-height:24px"></div>
+
+<hr>
+<h3>Go to a place</h3>
+<div id="startAt" style="font-size:18px;margin:6px">Start: finding your location...</div>
+<p><a href="https://www.google.com/maps" target="_blank" style="color:#9cf">Open Google Maps</a>, long-press the place, copy the two numbers and paste them here.<br>
+  <input id="dest" placeholder="Place name, or 12.971600, 77.594600" style="width:90%;max-width:400px;font-size:17px"></p>
+<button id="search">Search place</button>
+<div id="results"></div>
+<label><input type="checkbox" id="follow" checked> Keep map on my position</label>
+<div id="live" style="font-size:20px;margin:6px"></div>
+<progress id="bar" max="100" value="0" style="width:90%;max-width:400px"></progress>
+<div id="map" style="height:300px;max-width:420px;margin:8px auto;border-radius:8px"></div>
+<div style="font-size:13px">Tap the map to choose the destination</div>
+<label><input type="checkbox" id="paths" checked> Follow footpaths on the map (needs internet)</label>
+<label>Go-around step (m): <input id="side" type="number" value="1.5" min="0.5" max="5" step="0.5" style="width:55px"></label>
+<button id="navGo">Go to destination</button><button id="navHome">Return to start</button>
+<div id="routeInfo"></div>
+<div id="ns" style="font-size:18px;color:#80d8ff;min-height:48px"></div>
+<div style="font-size:12px;opacity:.7">Footpath routes: &copy; <a href="https://www.openstreetmap.org/copyright" style="color:#9cf">OpenStreetMap contributors</a>, routing by FOSSGIS. <a href="https://www.openstreetmap.org/fixthemap" style="color:#9cf">Fix the map</a></div>
+
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script type="module">
+const SERVICE = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+const CHAR    = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
+const W = 160, H = 120;
+
+const $ = id => document.getElementById(id);
+const video = $("video");
+const ctx = $("view").getContext("2d", { willReadFrequently: true });
+
+let characteristic = null, floor = null, pixels = null;
+let running = false, held = null;
+let state = { turning: null, reverseUntil: 0 };
+
+for (const [s, o] of [["need","nv"],["tol","tv"]]) {
+  const show = () => $(o).textContent = $(s).value;
+  $(s).oninput = show; show();
+}
+const status = text => $("status").textContent = text;
+const ready = () => $("start").disabled = !(floor && (characteristic || $("dry").checked));
+
+// ---------- BLE ----------
+let queue = Promise.resolve(), pending = 0, lastCmd = "", lastAt = 0;
+function send(cmd) {
+  if (!characteristic) return;
+  pending++; lastCmd = cmd; lastAt = performance.now();
+  const data = new TextEncoder().encode(cmd);
+  queue = queue.then(() => characteristic?.writeValueWithResponse(data))
+               .catch(e => status("Send failed: " + e.message))
+               .finally(() => pending--);
+}
+// Send at once when the command changes, otherwise repeat every 100 ms
+let rockSide = null, rockFirst = null, rockCount = 0, rockAt = 0, fwdSince = null, forcedAt = -1e9;
+
+// Swinging right, left, right, left: go the other way; reverse first if that side is not clear
+function noteTurn(cmd) {
+  const now = performance.now();
+  const reset = () => { rockSide = null; rockCount = 0; };
+  if (held || !(running || backingUp() || nav?.mode === "avoid")) return reset();
+  if (esc && (esc.phase === "back" || esc.phase === "force")) return;
+  if (now - rockAt > 6000) reset();
+
+  if (cmd === "FORWARD") {
+    fwdSince ??= now;
+    if (now - fwdSince > 2000) reset();
+    return;
+  }
+  fwdSince = null;
+  if (cmd !== "LEFT" && cmd !== "RIGHT") return;
+
+  rockAt = now;
+  if (rockSide === null) rockFirst = cmd;
+  else if (cmd !== rockSide) rockCount++;
+  rockSide = cmd;
+  if (rockCount < 3) return;
+
+  const other = rockFirst === "RIGHT" ? "LEFT" : "RIGHT";
+  const clear = zonesNow[other === "LEFT" ? 0 : 2] >= +$("need").value;
+  const again = now - forcedAt < 20000;
+  forcedAt = now;
+  reset();
+  esc = { side: other, turned: 90, avoid: true };
+  if ((again || !clear) && $("unstick").checked) {
+    esc.then = other;
+    phase("back", now, 500 * (+$("perM").value || 5));
+  } else phase("force", now, turnMs(90));
+  $("whyStuck").textContent = "Swinging: going " + other;
+}
+
+function keep(cmd) {
+  noteTurn(cmd);
+  if (pending === 0 && (cmd !== lastCmd || performance.now() - lastAt >= 100)) send(cmd);
+}
+
+$("connect").onclick = async () => {
+  try {
+    const device = await navigator.bluetooth.requestDevice({ filters: [{ name: "AI_ROBOT" }], optionalServices: [SERVICE] });
+    device.addEventListener("gattserverdisconnected", () => {
+      characteristic = null; halt(); ready(); status("Robot disconnected");
+    });
+    const server = await device.gatt.connect();
+    characteristic = await (await server.getPrimaryService(SERVICE)).getCharacteristic(CHAR);
+    status("Robot connected"); ready();
+  } catch (e) { status("Bluetooth: " + e.message); }
+};
+
+// ---------- FLOOR COLOUR ----------
+// Brightness + two colour values for the pixel at index i
+function ycc(p, i) {
+  const r = p[i], g = p[i + 1], b = p[i + 2];
+  return [0.299*r + 0.587*g + 0.114*b, -0.169*r - 0.331*g + 0.5*b, 0.5*r - 0.419*g - 0.081*b];
+}
+
+// Learn from the bottom middle of the picture (must be clear floor)
+function learnFloor(p) {
+  const sum = [0,0,0], sq = [0,0,0]; let n = 0;
+  for (let y = H*0.75|0; y < H; y++)
+    for (let x = W*0.25|0; x < W*0.75; x++) {
+      ycc(p, (y*W + x)*4).forEach((v, k) => { sum[k] += v; sq[k] += v*v; });
+      n++;
+    }
+  const mean = sum.map(v => v/n);
+  // minimum spread so a very plain floor is not judged too strictly
+  const dev = sq.map((v, k) => Math.max(Math.sqrt(Math.max(0, v/n - mean[k]**2)), [14,5,5][k]));
+  return { mean, dev };
+}
+
+function isFloor(p, i, f, tol) {
+  const r = p[i], g = p[i + 1], b = p[i + 2];
+  const y = 0.299*r + 0.587*g + 0.114*b;
+  const cb = -0.169*r - 0.331*g + 0.5*b;
+  const cr = 0.5*r - 0.419*g - 0.081*b;
+  return Math.abs(y - f.mean[0])  < f.dev[0]*tol*1.5 &&   // allow for shadows
+         Math.abs(cb - f.mean[1]) < f.dev[1]*tol &&
+         Math.abs(cr - f.mean[2]) < f.dev[2]*tol;
+}
+
+// Walk up each column until 3 non-floor pixels in a row
+function roadClear(p, f, tol) {
+  const bottom = H - 2, top = H*0.45|0;
+  const columns = [];
+  const zones = [0,1,2].map(z => {
+    const values = [];
+    for (let i = 0; i < 12; i++) {
+      const x = ((z + (i + 0.5)/12) * W/3) | 0;
+      let y = bottom, miss = 0;
+      while (y > top && miss < 3) miss = isFloor(p, (y--*W + x)*4, f, tol) ? 0 : miss + 1;
+      const clear = Math.max(0, Math.min(1, (bottom - y - (miss === 3 ? 3 : 0)) / (bottom - top)));
+      values.push(clear); columns.push({ x, clear });
+    }
+    values.sort((a, b) => a - b);
+    return Math.round(values[2]*100);          // cautious: 3rd worst of 12 columns
+  });
+  return { zones, columns };
+}
+
+// ---------- STUCK? REVERSE 0.5 m, THEN CARRY ON ----------
+let zonesNow = [100, 100, 100], boxedSince = null, lastTurn = null, flips = 0;
+// obstacle: turn 30, look, turn 20 more while blocked, then drive on (stuck: reverse first)
+const FIRST_TURN = 20, NEXT_TURN = 20;      // degrees
+const FIRST_PAUSE = 400, NEXT_PAUSE = 400;     // ms (a new camera picture is also needed)
+let esc = null, lastEscape = null, frameNo = 0;
+let motion = 99, shots = [];                 // recent pictures, one every 50 ms
+let stillSince = null, noWaySince = null, forwardSince = null, backs = [];
+
+// Every 50 ms: how much the picture changed compared with 0.3 seconds ago (0 = not at all)
+function measureMotion(p, now) {
+  if (shots.length && now - shots[shots.length - 1].t < 50) return;
+  const grey = [];
+  for (let i = 0; i < p.length; i += 16) grey.push((p[i] + p[i + 1] + p[i + 2]) / 3);
+  while (shots.length > 1 && now - shots[1].t >= 300) shots.shift();
+  if (shots.length && now - shots[0].t >= 300)
+    motion = grey.reduce((s, v, k) => s + Math.abs(v - shots[0].grey[k]), 0) / grey.length;
+  shots.push({ grey, t: now });
+  $("stuckInfo").textContent = "Picture change: " + motion.toFixed(1);
+}
+
+function resetStuck() { esc = lastEscape = null; stillSince = noWaySince = forwardSince = boxedSince = lastTurn = null; flips = 0; backs = []; }
+const backingUp = () => esc !== null;              // true until it is out
+
+function phase(name, now, ms) { Object.assign(esc, { phase: name, until: now + ms, frame: frameNo }); }
+const turnMs = deg => 1000 * (+$("turnSec").value || 2.5) * deg / 90;
+const obstacle = now => zonesNow[1] < +$("need").value;   // camera
+
+// Called while stuck: gives the next drive command
+function escapeCmd(now) {
+  if (esc.phase === "back") {
+    if (now < esc.until) return "REVERSE";
+    if (esc.then) {
+      esc.side = esc.then; esc.then = null;
+      phase("force", now, turnMs(90));
+    } else phase("pause", now, FIRST_PAUSE);
+  }
+  if (esc.phase === "force") {
+    if (now < esc.until) return esc.side;
+    phase("pause", now, NEXT_PAUSE);
+  }
+  if (esc.phase === "pause") {
+    // stand still until the camera has delivered two new pictures
+    if (now < esc.until || frameNo < esc.frame + 2) return "STOP";
+    if (!esc.side) {                              // first turn: pick the more open side and keep it
+      esc.side = !esc.avoid && backs.length > 1 && lastEscape ? lastEscape : zonesNow[0] >= zonesNow[2] ? "LEFT" : "RIGHT";
+      if (!esc.avoid) lastEscape = esc.side;
+      esc.turned = FIRST_TURN;
+      phase("turn", now, turnMs(FIRST_TURN));
+    } else if (!obstacle(now)) {
+      esc = null;                                 // clear: drive on until stuck again
+      return "FORWARD";
+    } else if (esc.turned >= 180 && $("unstick").checked) {               // looked all round: back up again
+      Object.assign(esc, { side: null, turned: 0 });
+      phase("back", now, 500 * (+$("perM").value || 5));
+      return "REVERSE";
+    } else {
+      esc.turned += NEXT_TURN;
+      phase("turn", now, turnMs(NEXT_TURN));
+    }
+  }
+  if (esc.phase === "turn") {
+    // still check while turning away: picture not changing means it cannot turn
+    if ($("unstick").checked && motion < +$("still").value) esc.stillSince ??= now; else esc.stillSince = null;
+    if (esc.stillSince !== null && now - esc.stillSince > 1000 * Math.max(0.6, +$("wait").value || 1)) {
+      $("whyStuck").textContent = "Last stuck: picture not changing";
+      backs.push(now);
+      Object.assign(esc, { side: null, turned: 0, avoid: false, stillSince: null });
+      phase("back", now, 500 * (+$("perM").value || 5));
+      return "REVERSE";
+    }
+    if (now < esc.until) return esc.side;
+    phase("pause", now, NEXT_PAUSE);
+  }
+  return "STOP";
+}
+
+// Obstacle only in the middle or one side: turn without reversing
+// (all three blocked is left to the stuck check below, which reverses first)
+function startTurn(now) {
+  const need = +$("need").value;
+  if (zonesNow[1] >= need || ($("unstick").checked && zonesNow.every(z => z < need))) return false;
+  stillSince = noWaySince = forwardSince = boxedSince = lastTurn = null; flips = 0;
+  esc = { side: null, turned: 0, avoid: true };
+  phase("pause", now, 0);
+  state = { turning: null, reverseUntil: 0 };
+  // on a trip: go straight a short way before aiming at the goal again
+  if (nav) Object.assign(nav, { mode: "settle", next: "pass", wait: 0, dir: 0, leg: null, side: null, blocked: 0 });
+  return true;
+}
+
+// Look at each drive command and start reversing when the robot is not getting anywhere
+function watchStuck(cmd, centreBlocked, now) {
+  if (backingUp()) return;
+  if (!$("unstick").checked) { stillSince = noWaySince = boxedSince = lastTurn = null; return; }
+  const turning = cmd === "LEFT" || cmd === "RIGHT";
+
+  if (cmd !== "STOP" && motion < +$("still").value) stillSince ??= now; else stillSince = null;
+
+  if (cmd === "FORWARD") {
+    forwardSince ??= now;
+    if (now - forwardSince > 500) { noWaySince = null; lastTurn = null; flips = 0; }
+  } else {
+    forwardSince = null;
+    if (turning || (cmd === "STOP" && centreBlocked)) noWaySince ??= now;
+    else if (cmd === "STOP") noWaySince = null;     // waiting for GPS etc: not stuck
+  }
+
+  // straight from the camera: left, centre and right are all blocked
+  const need = +$("need").value;
+  if (zonesNow.every(z => z < need)) boxedSince ??= now; else boxedSince = null;
+  const boxed = boxedSince !== null && now - boxedSince > 30;
+
+  // right, then left (or the reverse) with something ahead: it is only rocking in place
+  const ahead = centreBlocked;
+  let rocking = false;
+  if (cmd === "LEFT" || cmd === "RIGHT") {
+    if (lastTurn !== null && lastTurn !== cmd) flips++;
+    rocking = false;
+    lastTurn = cmd;
+  }
+
+  const wait = 1000 * Math.max(0.6, +$("wait").value || 1);
+  const still = stillSince !== null && now - stillSince > wait;
+  const planned = gps?.turning || nav?.mode === "aim";   // a route turn: give it time
+  const noWay = noWaySince !== null && now - noWaySince > (ahead && !planned ? 1.2 * wait : 4 * wait);
+  if (!still && !noWay && !boxed && !rocking) return;
+
+  $("whyStuck").textContent = "Last stuck: " + (boxed ? "all sides blocked" : rocking ? "rocking right and left" :
+    still ? "picture not changing" : "turning too long");
+  stillSince = noWaySince = forwardSince = boxedSince = lastTurn = null; flips = 0;
+  backs = backs.filter(t => now - t < 60000);
+  const limit = +$("tries").value || 0;
+  if (limit && backs.length >= limit) {
+    resetStuck(); cancelGps(); cancelNav(); halt();
+    return status("Stopped: still stuck after " + limit + " tries. Please move the robot");
+  }
+  backs.push(now);
+  esc = { side: null, turned: 0 };
+  phase("back", now, 500 * (+$("perM").value || 5));    // time needed for 0.5 m
+  state = { turning: null, reverseUntil: 0 };
+  // on a trip: go straight a short way past the spot before aiming at the goal again
+  if (nav) Object.assign(nav, { mode: "settle", next: "pass", wait: 0, dir: 0, leg: null, side: null, blocked: 0 });
+}
+
+// ---------- DECISION ----------
+function decide([left, centre, right], need, s, now) {
+  if (now < s.reverseUntil) return "REVERSE";
+  if (centre >= need + (s.turning ? 10 : 0)) { s.turning = null; return "FORWARD"; }
+  if (s.turning) return s.turning;             // keep the same side until clear
+  s.turning = left >= right ? "LEFT" : "RIGHT";
+  if (left < need && right < need && centre < need) { s.reverseUntil = now + 400; return "REVERSE"; }
+  return s.turning;
+}
+
+// ---------- ONE CAMERA FRAME ----------
+function frame() {
+  video.requestVideoFrameCallback(frame);
+  const t0 = performance.now();
+  ctx.drawImage(video, 0, 0, W, H);
+  pixels = ctx.getImageData(0, 0, W, H).data;
+
+  let action = held ?? "STOP";
+  frameNo++;
+  measureMotion(pixels, t0);
+  if (!(running || nav || gps) || held) resetStuck();
+  if (floor) {
+    const need = +$("need").value;
+    const road = roadClear(pixels, floor, +$("tol").value);
+    zonesNow = road.zones;
+    if (running && !held) {
+      if (backingUp() || startTurn(t0)) action = escapeCmd(t0);
+      else {
+        action = decide(road.zones, need, state, t0);
+        watchStuck(action, road.zones[1] < need, t0);
+        if (!running) action = "STOP";              // gave up
+      }
+    }
+
+    ctx.fillStyle = "#0f6";
+    for (const c of road.columns) ctx.fillRect(c.x, H - 2 - c.clear*H*0.54, 2, c.clear*H*0.54);
+    ["zl","zc","zr"].forEach((id, i) => {
+      $(id).textContent = ["L ","C ","R "][i] + road.zones[i] + "%";
+      $(id).style.background = road.zones[i] >= need ? "#2e7d32" : "#c62828";
+    });
+  }
+  if ((running || held) && !$("dry").checked) keep(action);
+  $("action").textContent = action;
+  if (running) status("Autonomous: " + (performance.now() - t0).toFixed(1) + " ms per frame");
+}
+
+// ---------- BUTTONS ----------
+function halt() {
+  running = false; held = null;
+  state = { turning: null, reverseUntil: 0 };
+  send("REMOTE");                              // firmware stops the motors
+}
+
+$("learn").onclick = () => {
+  if (!pixels) return;
+  halt(); floor = learnFloor(pixels); ready(); status("Floor learned");
+};
+$("start").onclick = () => { held = null; running = true; send("CAM"); };
+$("stop").onclick = () => { halt(); status("Stopped"); };
+$("dry").onchange = () => { halt(); ready(); };
+
+for (const button of document.querySelectorAll(".pad button")) {
+  button.onpointerdown = e => {
+    button.setPointerCapture(e.pointerId);
+    running = false; send("CAM"); held = button.dataset.cmd;
+  };
+  button.onpointerup = button.onpointercancel = () => { if (held) halt(); };
+  button.oncontextmenu = e => e.preventDefault();
+}
+document.addEventListener("visibilitychange", () => { if (document.hidden) halt(); });
+
+// ========== ADDED: GPS ROUTE and GO TO A PLACE ==========
+let nav = null, navCmd = "STOP", lastRoad = null, lastRoadAt = 0, videoTime = -1;
+
+// Works with both sketches: AI_ROBOT (word commands) and OpenBot (c<left>,<right>)
+const OB_SERVICE = "61653dc3-4021-4d1e-ba83-8b4eec61d613";
+const OB_RX      = "06386c14-86ea-4d71-811c-48f97c58f8c9";
+let openBot = false;
+
+// OpenBot message: heartbeat + motor speeds. The robot stops 750 ms after the last one
+function openBotMessage(cmd) {
+  const d = +$("drive").value, t = +$("spin").value;
+  const [l, r] = { FORWARD: [d, d], REVERSE: [-d, -d], LEFT: [-t, t], RIGHT: [t, -t] }[cmd] ?? [0, 0];
+  return "h750\nc" + l + "," + r + "\n";
+}
+
+const plainSend = send;
+send = cmd => {
+  const out = $("swap").checked ? ({ LEFT: "RIGHT", RIGHT: "LEFT" }[cmd] ?? cmd) : cmd;
+  plainSend(openBot ? openBotMessage(out) : out);
+  if (characteristic) lastCmd = cmd;
+};
+
+$("connect").onclick = async () => {
+  try {
+    const device = await navigator.bluetooth.requestDevice({
+      filters: [{ name: "AI_ROBOT" }, { services: [OB_SERVICE] }], optionalServices: [SERVICE, OB_SERVICE] });
+    device.addEventListener("gattserverdisconnected", () => {
+      characteristic = null; halt(); ready(); status("Robot disconnected");
+    });
+    const server = await device.gatt.connect();
+    openBot = device.name !== "AI_ROBOT";
+    const service = await server.getPrimaryService(openBot ? OB_SERVICE : SERVICE);
+    characteristic = await service.getCharacteristic(openBot ? OB_RX : CHAR);
+    status("Robot connected: " + (openBot ? "OpenBot" : "AI_ROBOT")); ready();
+  } catch (e) { status("Bluetooth: " + e.message); }
+};
+
+// Take the L, C, R values the camera shows on screen
+function readRoad(now) {
+  if (video.currentTime !== videoTime) { videoTime = video.currentTime; lastRoadAt = now; }
+  lastRoad = ["zl", "zc", "zr"].map(id => parseInt($(id).textContent.slice(2)) || 0);
+}
+
+// ---------- GPS ROUTE ----------
+const TIMED_MAX = 5;   // up to this many metres: timed. Longer: GPS
+let gpsCmd = "STOP", gps = null, fix = null, heading = null, headingAt = 0, sensorsOn = false;
+const tell = text => { status(text); $("gs").textContent = text; };
+
+const R = 6371000;
+const rad = d => d * Math.PI / 180, deg = r => r * 180 / Math.PI;
+function distance(a, b) {                       // metres between two points
+  const h = Math.sin(rad(b.lat - a.lat) / 2) ** 2 +
+            Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(rad(b.lon - a.lon) / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+function bearing(a, b) {                        // direction from a to b, 0 = north
+  const d = rad(b.lon - a.lon);
+  return (deg(Math.atan2(Math.sin(d) * Math.cos(rad(b.lat)),
+    Math.cos(rad(a.lat)) * Math.sin(rad(b.lat)) - Math.sin(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.cos(d))) + 360) % 360;
+}
+const showStart = () => { if (fix) $("startAt").textContent =
+  "Start: " + fix.lat.toFixed(6) + ", " + fix.lon.toFixed(6) + " (\u00b1" + fix.acc.toFixed(0) + " m" + (fix.acc > 20 ? ", too weak: go outside" : ", ready") + ")"; };
+const showGps = () => $("gi").textContent =
+  (fix ? fix.lat.toFixed(6) + ", " + fix.lon.toFixed(6) + " (\u00b1" + fix.acc.toFixed(0) + " m)" : "Waiting for GPS") +
+  "";
+
+const wrap = d => ((d + 540) % 360) - 180;
+let gyro = 0;                                   // estimated turn angle
+// No gyroscope or compass: the angle is worked out from how long the robot has turned
+let turnedAt = performance.now();
+setInterval(() => {
+  const now = performance.now(), dt = Math.min(now - turnedAt, 100) / 1000;
+  turnedAt = now;
+  const cmd = nav ? navCmd : gps ? gpsCmd : "STOP";
+  const rate = 90 / (+$("turnSec").value || 2.5);
+  gyro = (gyro + (cmd === "RIGHT" ? rate : cmd === "LEFT" ? -rate : 0) * dt + 360) % 360;
+  if (nav || gps) $("dbg").textContent = "GPS command: " + cmd;
+}, 20);
+
+function startSensors() {
+  if (sensorsOn) return;
+  sensorsOn = true;
+  navigator.geolocation.watchPosition(
+    p => { fix = { lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy, t: performance.now() }; showGps(); if (!nav) showStart(); },
+    e => $("gi").textContent = $("startAt").textContent = e.code === 1
+      ? "Location blocked. Tap the icon left of the web address, allow Location, then reload"
+      : "GPS problem: " + e.message + ". Turn on phone Location and go outside",
+    { enableHighAccuracy: true, maximumAge: 0 });
+  showGps();
+}
+
+function startGps() {
+  if (!floor) return tell("Press Learn floor first");
+  if (!characteristic && !$("dry").checked) return tell("Connect the robot first");
+  startSensors();
+  let first = 0;
+  const parts = [];
+  for (const text of $("cmds").value.toLowerCase().split(/[,\n]+/).map(t => t.trim()).filter(Boolean)) {
+    const m = text.replace("forword", "forward").match(/^(forward|left|right|reverse)(?:\s*(\d+(?:\.\d+)?)\s*m?)?$/);
+    if (!m) return tell("Cannot understand: " + text);
+    if (m[1] === "forward" && !m[2]) return tell("Add a distance, for example: forward 5");
+    const side = m[1] === "left" ? -90 : m[1] === "right" ? 90 : 0;
+    // "left" or "right" alone only turns; "reverse" alone moves 1 m
+    const metres = m[2] ? +m[2] : m[1] === "reverse" ? 1 : 0;
+    const secs = +$("perM").value;
+    parts.push({ name: metres ? m[1] + " " + metres + " m" : m[1], metres, turn: first + side, secs,
+      cmd: m[1] === "reverse" ? "REVERSE" : "FORWARD",
+      limit: (metres * secs * 1.5 + 3) * 1000 });   // safety time limit
+    first = 0;
+  }
+  if (!parts.length) return tell("Type a command");
+  if (parts.some(p => p.metres > TIMED_MAX) && (!fix || fix.acc > 10))
+    return tell("Wait for GPS accuracy of 10 m or better");
+  halt();
+  gps = { parts, i: 0, last: performance.now(), aim: gyro };
+  beginTurn();
+  send("CAM");
+}
+
+// Work out how far to turn for the current part
+function beginTurn() {
+  const g = gps;
+  g.aim = (g.aim + g.parts[g.i].turn + 360) % 360;
+  const need = wrap(g.aim - gyro);
+  Object.assign(g, { turning: true, dir: need < 0 ? -1 : 1, need: Math.abs(need),
+    turned: 0, prev: gyro, turnTime: 0, rest: 0 });
+}
+
+function abortGps(text) { gps = null; gpsCmd = "STOP"; halt(); tell(text); return "STOP"; }
+
+function gpsStep(centre, need, now) {
+  const g = gps, part = g.parts[g.i];
+  const dt = Math.min(now - g.last, 100);
+  g.last = now;
+  if (g.turning) {                              // one direction only, never turns back
+    g.turned += g.dir * wrap(gyro - g.prev);
+    g.prev = gyro;
+    if (g.need >= 20 && g.turned < g.need - 2) {
+      g.turnTime += dt;
+      if (g.turned < -30) return abortGps("Stopped: turned the wrong way. LEFT and RIGHT are swapped");
+      if (g.turnTime > 6000) return abortGps("Stopped: turn not detected. Is the phone fixed on the robot?");
+      tell("Turning for " + part.name + ": " + Math.max(0, g.turned).toFixed(0) + " of " + g.need.toFixed(0) + "\u00b0");
+      return g.dir > 0 ? "RIGHT" : "LEFT";
+    }
+    g.need = 0;
+    g.rest += dt;
+    if (g.rest > 500 && part.metres === 0) {      // turn only: go to the next command
+      g.i++;
+      if (g.i === g.parts.length) return abortGps("Route finished");
+      beginTurn();
+    } else if (g.rest > 500) Object.assign(g, { turning: false, start: fix, seen: fix?.t, hits: 0, time: 0, off: 0, tapEnd: 0 });
+    return "STOP";
+  }
+
+  const timed = part.metres <= TIMED_MAX;
+  if (!timed && (!fix || now - fix.t > 4000)) { tell("Waiting for GPS"); return "STOP"; }
+  if (!timed && fix.acc > 15) { tell("Paused: weak GPS"); return "STOP"; }
+  if (part.cmd === "FORWARD" && centre < need) { tell("Paused: path blocked"); return "STOP"; }
+
+  g.time += dt;
+  let reached;
+  if (timed) {
+    reached = g.time >= part.metres * part.secs * 1000;
+    tell(part.name + ": timed, " + (g.time / 1000).toFixed(1) + " s");
+  } else {
+    const done = distance(g.start, fix);
+    if (fix.t !== g.seen) { g.seen = fix.t; g.hits = done >= part.metres ? g.hits + 1 : 0; }
+    tell(part.name + ": GPS shows " + Math.max(0, done).toFixed(1) + " m");
+    reached = g.hits >= 2;
+    if (!reached && g.time > part.limit) return abortGps("Stopped: time limit, GPS did not reach " + part.metres + " m");
+  }
+  if (reached) {
+    g.i++;
+    if (g.i === g.parts.length) return abortGps("Route finished");
+    beginTurn();
+    return "STOP";
+  }
+  return part.cmd;
+}
+$("gpsOn").onclick = startSensors;
+$("gpsRun").onclick = startGps;
+
+// Runs the route on its own timer, so frame() above is not touched
+setInterval(() => {
+  if (!gps) return;
+  if (!characteristic && !$("dry").checked) { gps = null; return tell("Robot disconnected"); }
+  const centre = parseInt($("zc").textContent.slice(2));      // C % from the camera
+  const now = performance.now();
+  const g = gps.parts[gps.i];
+  if (backingUp() || (!gps.turning && g.cmd === "FORWARD" && startTurn(now))) { gpsCmd = escapeCmd(now); gps.last = now; gps.prev = gyro; tell("Obstacle: finding another way"); }
+  else {
+    gpsCmd = gpsStep(centre, +$("need").value, now);
+    if (gps) watchStuck(gpsCmd, centre < +$("need").value, now);
+  }
+  if (gps && !$("dry").checked) keep(gpsCmd);
+}, 40);
+
+// Any of your buttons cancels the GPS route (their own actions still run)
+function cancelGps() {
+  if (!gps) return;
+  gps = null; gpsCmd = "STOP"; tell("GPS route stopped");
+}
+for (const id of ["stop", "start", "learn"]) $(id).addEventListener("click", cancelGps);
+$("dry").addEventListener("change", cancelGps);
+for (const button of document.querySelectorAll(".pad button")) button.addEventListener("pointerdown", cancelGps);
+document.addEventListener("visibilitychange", () => { if (document.hidden) cancelGps(); });
+
+// ---------- GO TO A PLACE ----------
+const ROUTER = "https://routing.openstreetmap.de/routed-foot/route/v1/driving/";
+const ntell = text => { $("ns").textContent = text; };
+
+// Accepts "12.97, 77.59" or a long Google Maps link that contains the numbers
+function parsePlace(text) {
+  const m = text.match(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/) ||      // the pin inside a place link
+            text.match(/(?:@|[?&](?:q|query)=|^[^\d-]*)(-?\d+\.\d+)\s*(?:,|%2C)\s*(-?\d+\.\d+)/);
+  if (!m || Math.abs(+m[1]) > 90 || Math.abs(+m[2]) > 180) return null;
+  return { lat: +m[1], lon: +m[2] };
+}
+
+// Points to drive through along mapped footpaths
+async function footRoute(from, to) {
+  const url = ROUTER + from.lon + "," + from.lat + ";" + to.lon + "," + to.lat + "?overview=simplified&geometries=geojson&alternatives=true";
+  const reply = await fetch(url, { signal: AbortSignal.timeout(10000) });
+  const data = await reply.json();
+  if (data.code !== "Ok") throw new Error(data.message || data.code);
+  const best = data.routes.reduce((a, b) => b.distance < a.distance ? b : a);   // shortest offered
+  $("routeInfo").textContent = "Route: " + best.distance.toFixed(0) + " m (shortest of " + data.routes.length + ")";
+  return best.geometry.coordinates.map(([lon, lat]) => ({ lat, lon }));
+}
+
+let planning = false, planId = 0;
+async function startNav() {
+  if (planning) return;
+  if (!floor) return ntell("Press Learn floor first");
+  if (!characteristic && !$("dry").checked) return ntell("Connect the robot first");
+  const dest = parsePlace($("dest").value);
+  if (!dest) return ntell("Press Search place and pick a result, or paste latitude, longitude");
+  $("routeInfo").textContent = "";
+  startSensors();
+
+  // The starting point comes from GPS. Wait here until it is good enough
+  planning = true; const id = ++planId;
+  for (let waited = 0; ; waited += 0.5) {
+    const missing = !fix || performance.now() - fix.t > 10000 ? "your location" :
+      fix.acc > 20 ? "better GPS accuracy (now \u00b1" + fix.acc.toFixed(0) + " m)" : "";
+    if (!missing) break;
+    if (waited >= 90) { planning = false; return ntell("Could not get " + missing + ". Go to an open place and press Go again"); }
+    ntell("Waiting for " + missing + "... STOP cancels");
+    await new Promise(done => setTimeout(done, 500));
+    if (id !== planId) { planning = false; return ntell("Trip stopped"); }
+  }
+  planning = false;
+  if (!characteristic && !$("dry").checked) return ntell("Robot disconnected");
+  const total = distance(fix, dest);
+  if (total < 5) return ntell("You are already there (" + total.toFixed(0) + " m). GPS cannot guide such a short move");
+  if (total > 2000) return ntell("That is " + (total / 1000).toFixed(1) + " km away. Check the numbers (limit 2 km)");
+
+  cancelGps(); halt();
+  let points = [dest];
+  if ($("paths").checked) {
+    planning = true; ntell("Finding a footpath route...");
+    try { points = [...await footRoute(fix, dest), dest]; }
+    catch (e) { planning = false; return ntell("No footpath route: " + e.message + ". Untick the box to go straight"); }
+    planning = false;
+    if (id !== planId) return;                    // STOP was pressed while waiting
+  }
+  nav = { points, i: 0, mode: "drive", known: false, findTime: 0, offset: 0, last: performance.now(),
+    best: Infinity, stuck: 0, hits: 0, seen: null, blocked: 0, side: null, hitDist: 0,
+    tries: 0, leg: null, tapEnd: 0 };
+  send("CAM");
+  navigator.wakeLock?.request("screen").catch(() => {});
+}
+
+function endNav(text) { if (text.startsWith("Destination reached")) { $("bar").value = 100;
+  $("live").textContent = "Arrived. Covered " + metresText(nav.done ?? 0) + " | Left 0 m"; } nav = null; navCmd = "STOP"; halt(); ntell(text); $("gs").textContent = ""; return "STOP"; }
+
+// Start turning away from an obstacle
+function startAvoid(n, zones, err, dist) {
+  if (!n.side) {                                  // pick a side once, keep it until past
+    const [left, , right] = zones;
+    n.side = Math.abs(left - right) > 20 ? (left > right ? "LEFT" : "RIGHT") : (err < 0 ? "LEFT" : "RIGHT");
+    n.hitDist = dist;
+  }
+  Object.assign(n, { mode: "avoid", turned: 0, prev: gyro, turnTime: 0, blocked: 0 });
+}
+const settle = (n, next) => Object.assign(n, { mode: "settle", next, wait: 0 });
+
+function navStep(zones, need, now) {
+  const n = nav, dry = $("dry").checked;
+  const dt = Math.min(now - n.last, 100);
+  n.last = now;
+  if (now - lastRoadAt > 700) { ntell("Paused: no camera picture"); return "STOP"; }
+  if (!fix || now - fix.t > 4000) { n.leg = null; ntell("Paused: waiting for GPS"); return "STOP"; }
+  if (fix.acc > 25) { n.leg = null; ntell("Paused: weak GPS"); return "STOP"; }
+
+  const goal = n.points[n.i], final = n.i === n.points.length - 1;
+  const dist = distance(fix, goal);
+  const radius = Math.max(3, Math.min(fix.acc, 6));
+  if (dist < radius) {
+    if (fix.t !== n.seen) { n.seen = fix.t; n.hits++; }
+    if (!final || n.hits >= 2) {
+      if (final) return endNav("Destination reached (within about " + radius.toFixed(0) + " m)");
+      n.i++; Object.assign(n, { best: Infinity, stuck: 0, hits: 0, side: null, mode: "aim", dir: 0, leg: null });
+    }
+    return "STOP";
+  }
+  n.hits = 0;
+
+  // give up if we have not got any nearer for a long time
+  if (dist < n.best - 3) { n.best = dist; n.stuck = 0; n.tries = 0; } else n.stuck += dt;
+  if (n.stuck > 120000) return endNav("Stopped: cannot find a way through. Move the robot and try again");
+  if (!n.known) {                                 // direction not known yet
+    n.stuck = 0; n.best = dist; n.findTime += dt;
+    if (n.findTime > 180000) return endNav("Stopped: GPS could not find the direction. Try a more open place");
+  }
+  if (n.side && dist < n.hitDist - 3) n.side = null;    // past the obstacle
+
+  const err = n.known ? wrap(bearing(fix, goal) - (gyro + n.offset)) : 0;   // + means turn right
+  const centre = zones[1];
+  ntell((final ? "Destination " : "Point " + (n.i + 1) + " of " + n.points.length + ": ") +
+    dist.toFixed(0) + " m" + (n.known ? ", " + Math.abs(err).toFixed(0) + "\u00b0 " + (err < 0 ? "left" : "right") + " | " + n.mode
+    : " | driving straight to find direction"));
+
+  // The direction comes only from how GPS moves while the robot drives straight
+  if (n.mode === "drive" || n.mode === "pass") {
+    if (!n.leg || Math.abs(wrap(gyro - n.leg.gyro)) > 10) n.leg = { from: fix, gyro };
+    else if (fix.acc <= (n.known ? 10 : 20) && distance(n.leg.from, fix) >= 8) {
+      const change = wrap(bearing(n.leg.from, fix) - (n.leg.gyro + n.offset));
+      n.offset = wrap(n.offset + (n.known ? 0.6 : 1) * change);
+      n.leg = { from: fix, gyro };
+      if (!n.known) { n.known = true; n.mode = "aim"; n.dir = 0; return "STOP"; }
+    }
+  } else n.leg = null;
+
+  if (n.mode === "settle") {                      // stand still so the robot stops coasting
+    n.wait += dt;
+    if (n.wait > 400) {
+      Object.assign(n, { mode: n.next, dir: 0, time: 0, hold: gyro, blocked: 0 });
+    }
+    return "STOP";
+  }
+
+  if (n.mode === "aim") {                         // turn to face the goal
+    if (!n.dir) Object.assign(n, { dir: err < 0 ? -1 : 1, turned: 0, prev: gyro, turnTime: 0 });
+    n.turned += n.dir * wrap(gyro - n.prev); n.prev = gyro; n.turnTime += dt;
+    const passed = Math.sign(err) !== n.dir && Math.abs(err) < 60;
+    if (Math.abs(err) <= 10 || passed) { settle(n, "drive"); return "STOP"; }
+    if (!dry && n.turned < -40) return endNav("Stopped: turn problem");
+    if (!dry && n.turnTime > 8000) return endNav("Stopped: turn took too long. Lower the 90\u00b0 turn seconds");
+    return n.dir > 0 ? "RIGHT" : "LEFT";
+  }
+
+  if (n.mode === "avoid") {                       // turn until the way ahead is open
+    n.turned += (n.side === "RIGHT" ? 1 : -1) * wrap(gyro - n.prev);
+    n.prev = gyro; n.turnTime += dt;
+    if (n.turned >= 30 && centre >= need + 10) { settle(n, "pass"); return "STOP"; }
+    if (n.turned > 150 || (!dry && n.turnTime > 8000)) {   // nothing open on this side
+      if (++n.tries > 3) return endNav("Stopped: blocked on all sides");
+      Object.assign(n, { mode: "back", time: 0, side: n.side === "LEFT" ? "RIGHT" : "LEFT" });
+      return "STOP";
+    }
+    return n.side;
+  }
+
+  if (n.mode === "back") {
+    n.time += dt;
+    if (n.time < 600) return "REVERSE";
+    startAvoid(n, zones, err, dist); return "STOP";
+  }
+
+  // "drive" (towards the goal) and "pass" (going around)
+  if (centre < need) {
+    n.blocked += dt;
+    if (n.blocked > 250) startAvoid(n, zones, err, dist);
+    return "STOP";
+  }
+  n.blocked = 0;
+
+  let steer = err;
+  if (n.mode === "pass") {
+    n.time += dt;
+    if (n.time >= $("side").value * $("perM").value * 1000) { n.mode = n.known ? "aim" : "drive"; n.dir = 0; return "STOP"; }
+    steer = wrap(n.hold - gyro);
+  } else if (Math.abs(err) > 30) { n.mode = "aim"; n.dir = 0; return "STOP"; }
+
+  if (now < n.tapEnd) return n.tapSide;           // short taps to stay straight
+  if (Math.abs(steer) > 12 && now > n.tapEnd + 700) {
+    n.tapEnd = now + 100; n.tapSide = steer > 0 ? "RIGHT" : "LEFT";
+    return n.tapSide;
+  }
+  return "FORWARD";
+}
+
+$("navGo").onclick = startNav;
+setInterval(() => {
+  if (!nav) return;
+  if (!characteristic && !$("dry").checked) return endNav("Robot disconnected");
+  const now = performance.now();
+  readRoad(now);
+  const onWay = (nav.mode === "drive" || nav.mode === "pass") && fix && fix.acc <= 25 && now - fix.t < 4000;
+  if (backingUp() || (onWay && startTurn(now))) { navCmd = escapeCmd(now); nav.last = now; ntell("Obstacle: finding another way"); }
+  else {
+    navCmd = navStep(lastRoad, +$("need").value, now);
+    if (nav) watchStuck(navCmd, lastRoad[1] < +$("need").value, now);
+  }
+  if (nav) $("gs").textContent = "Robot command: " + navCmd;
+  if (nav && !$("dry").checked) keep(navCmd);
+}, 40);
+
+// Every other control cancels the trip
+function cancelNav() {
+  planId++;
+  if (!nav) return;
+  nav = null; navCmd = "STOP"; ntell("Trip stopped");
+}
+for (const id of ["stop", "start", "learn", "gpsRun"]) $(id).addEventListener("click", cancelNav, true);
+$("dry").addEventListener("change", cancelNav);
+for (const button of document.querySelectorAll(".pad button")) button.addEventListener("pointerdown", cancelNav, true);
+document.addEventListener("visibilitychange", () => { if (document.hidden) cancelNav(); });
+
+// Remember these two settings on this phone
+for (const id of ["swap"]) {
+  try { const v = localStorage.getItem("opt2_" + id); if (v !== null) $(id).checked = v === "1"; } catch {}
+  $(id).addEventListener("change", () => { try { localStorage.setItem("opt2_" + id, $(id).checked ? "1" : "0"); } catch {} });
+}
+
+// ---------- MAP (position from the phone's GPS) ----------
+let home = null;                                  // where the last outward trip began
+let map = null, robotDot, destDot, trailLine, routeLine, shownTrip = null;
+if (window.L) {
+  map = L.map("map").setView([20, 78], 4);
+  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19,
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors' }).addTo(map);
+  trailLine = L.polyline([], { color: "#0aa", weight: 2 }).addTo(map);
+  routeLine = L.polyline([], { color: "#a0f", weight: 4 }).addTo(map);
+  robotDot = L.circleMarker([0, 0], { radius: 8, color: "#fff", fillColor: "#0c4", fillOpacity: 1 });
+  destDot = L.circleMarker([0, 0], { radius: 8, color: "#fff", fillColor: "#e33", fillOpacity: 1 });
+  map.on("click", e => {
+    if (nav) return ntell("Press STOP before choosing another place");
+    $("dest").value = e.latlng.lat.toFixed(6) + ", " + e.latlng.lng.toFixed(6);
+    destDot.setLatLng(e.latlng).addTo(map);
+  });
+} else $("map").textContent = "Map did not load. You can still paste the destination";
+
+let centred = false;
+setInterval(() => {
+  if (!map || !fix) return;
+  const here = [fix.lat, fix.lon];
+  robotDot.setLatLng(here).addTo(map);
+  if (!centred) { centred = true; map.setView(here, 18); }
+  if (!nav) return;
+  if (nav !== shownTrip) {                        // new trip: draw its route
+    shownTrip = nav; trailLine.setLatLngs([]);
+    routeLine.setLatLngs([here, ...nav.points.map(p => [p.lat, p.lon])]);
+    const end = nav.points[nav.points.length - 1];
+    destDot.setLatLng([end.lat, end.lon]).addTo(map);
+  }
+  trailLine.addLatLng(here);
+}, 1000);
+
+$("navGo").addEventListener("click", () => { if (fix && !nav) home = { lat: fix.lat, lon: fix.lon }; });
+$("navHome").onclick = () => {
+  if (!home) return ntell("Make a trip first, then Return to start can bring it back");
+  cancelNav();
+  $("dest").value = home.lat.toFixed(6) + ", " + home.lon.toFixed(6);
+  startNav();
+};
+
+// ---------- SEARCH, ROUTE PREVIEW AND LIVE POSITION ----------
+let arrow = null, circle = null, lastPoint = null, course = null, lastSearch = 0, previewId = 0;
+const metresText = m => m < 1000 ? m.toFixed(0) + " m" : (m / 1000).toFixed(2) + " km";
+
+async function preview(place) {
+  const id = ++previewId;
+  if (map) { destDot.setLatLng([place.lat, place.lon]).addTo(map); }
+  if (!fix) return ntell("Destination set. Waiting for your location");
+  let points = [place];
+  if ($("paths").checked) {
+    try { points = [...await footRoute(fix, place), place]; }
+    catch (e) { ntell("No footpath route: " + e.message); }
+  }
+  if (id !== previewId || nav) return;
+  if (map) {
+    const line = [[fix.lat, fix.lon], ...points.map(p => [p.lat, p.lon])];
+    routeLine.setLatLngs(line);
+    $("follow").checked = false;                  // show the whole route
+    map.fitBounds(line, { padding: [20, 20], maxZoom: 18 });
+  }
+  ntell("Destination is " + metresText(distance(fix, place)) + " away in a straight line. Press Go to destination");
+}
+
+function choose(place) {
+  if (nav) return ntell("Press STOP before choosing another place");
+  $("dest").value = place.lat.toFixed(6) + ", " + place.lon.toFixed(6);
+  $("results").textContent = "";
+  preview(place);
+}
+
+async function search() {
+  const text = $("dest").value.trim();
+  if (!text) return;
+  const typed = parsePlace(text);
+  if (typed) return choose(typed);
+  if (Date.now() - lastSearch < 1100) return;     // the free search allows 1 request a second
+  lastSearch = Date.now();
+  let url = "https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&q=" + encodeURIComponent(text);
+  if (fix) url += "&viewbox=" + [fix.lon - 0.05, fix.lat + 0.05, fix.lon + 0.05, fix.lat - 0.05].join(",");
+  $("results").textContent = "Searching...";
+  try {
+    const list = await (await fetch(url, { signal: AbortSignal.timeout(10000) })).json();
+    $("results").textContent = list.length ? "" : "Not found. Try another name, or tap the map";
+    for (const r of list) {
+      const place = { lat: +r.lat, lon: +r.lon };
+      const button = document.createElement("button");
+      button.textContent = r.display_name.split(",").slice(0, 3).join(",") +
+        (fix ? " (" + metresText(distance(fix, place)) + ")" : "");
+      button.onclick = () => choose(place);
+      $("results").append(button);
+    }
+  } catch (e) { $("results").textContent = "Search failed: " + e.message; }
+}
+$("search").onclick = search;
+$("dest").onkeydown = e => { if (e.key === "Enter") search(); };
+if (map) {
+  map.on("click", e => { if (!nav) preview({ lat: e.latlng.lat, lon: e.latlng.lng }); });
+  map.on("dragstart", () => $("follow").checked = false);
+  $("navGo").addEventListener("click", () => $("follow").checked = true);
+}
+$("follow").onchange = () => { if (map && fix && $("follow").checked) map.setView([fix.lat, fix.lon], 18); };
+
+// Move the marker, shorten the route and show the distance left
+setInterval(() => {
+  if (!fix) return;
+  const here = [fix.lat, fix.lon];
+  // direction of travel, only once we have moved far enough to trust it
+  if (!lastPoint) lastPoint = fix;
+  else if (distance(lastPoint, fix) >= 4) { course = bearing(lastPoint, fix); lastPoint = fix; }
+
+  if (map) {
+    circle ??= L.circle(here, { radius: fix.acc, weight: 1, interactive: false }).addTo(map);
+    circle.setLatLng(here).setRadius(fix.acc);
+    if (course !== null) {
+      arrow ??= L.marker(here, { interactive: false, zIndexOffset: 1000, icon: L.divIcon({ className: "", iconSize: [26, 26],
+        html: '<div style="font-size:26px;line-height:26px;color:#06c;text-shadow:0 0 3px #fff">&#11014;</div>' }) }).addTo(map);
+      arrow.setLatLng(here);
+      const icon = arrow.getElement()?.firstChild;
+      if (icon) icon.style.transform = "rotate(" + course + "deg)";
+    }
+    if ($("follow").checked) map.panTo(here);
+  }
+
+  if (!nav) return;                              // keep the last figures on screen
+  const rest = nav.points.slice(nav.i);
+  let left = distance(fix, rest[0]);
+  for (let i = 1; i < rest.length; i++) left += distance(rest[i - 1], rest[i]);
+  if (map) routeLine.setLatLngs([here, ...rest.map(p => [p.lat, p.lon])]);
+  const mins = Math.ceil(left * (+$("perM").value || 5) / 60);
+  // distance covered: add a step only when it is bigger than the usual GPS jitter
+  nav.done ??= 0; nav.mark ??= fix;
+  const step = distance(nav.mark, fix);
+  if (fix.acc <= 20 && step >= 4) { nav.done += step; nav.mark = fix; }
+  const percent = Math.round(100 * nav.done / (nav.done + left || 1));
+  $("bar").value = percent;
+  $("live").textContent = "Covered " + metresText(nav.done) + " | Left " + metresText(left) +
+    " (" + percent + "%, about " + mins + " min)";
+}, 1000);
+
+// Ask for location as soon as the page opens
+startSensors();
+
+// ---------- CAMERA ----------
+try {
+  video.srcObject = await navigator.mediaDevices.getUserMedia(
+    { video: { facingMode: "environment", width: 640, height: 480, frameRate: { ideal: 60 } } });
+  await video.play();
+  video.requestVideoFrameCallback(frame);
+  status("Point at clear floor, then press Learn floor");
+} catch (e) { status("Camera: " + e.message); }
+</script>
+</body>
+</html>
