@@ -43,7 +43,7 @@
 <label><input type="checkbox" id="dry"> Test mode (do not move)</label>
 <label><input type="checkbox" id="unstick" checked> Reverse 0.4 m when stuck (nothing checks behind)</label>
 <label>Stuck if picture changes less than: <input id="still" type="number" value="3" min="1" max="30" step="0.5" style="width:55px"></label>
-<label>Decide stuck after (seconds): <input id="wait" type="number" value="1" min="0.6" max="5" step="0.1" style="width:55px"></label>
+<label>Decide stuck after (seconds): <input id="wait" type="number" value="3" min="0.6" max="5" step="0.1" style="width:55px"></label>
 <label>Stop after this many stuck tries in a minute (0 = never stop): <input id="tries" type="number" value="0" min="0" max="50" style="width:55px"></label>
 <div id="stuckInfo">Picture change: -</div>
 <div id="whyStuck" style="color:#ffd54f"></div>
@@ -326,6 +326,7 @@ function escapeCmd(now) {
 // Only the front is blocked: turn without reversing
 // (all three blocked is left to the stuck check below, which reverses first)
 function startTurn(now) {
+  return false;   // normal obstacles: decide() handles them
   const need = +$("need").value;
   if (!obstacle(now) || allBlocked()) return false;
   stillSince = noWaySince = forwardSince = boxedSince = null;
